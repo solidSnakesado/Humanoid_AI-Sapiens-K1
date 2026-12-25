@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+env_isaaclab/
+
+# PyTorch / Isaac Lab / RL 학습 로그 및 대용량 모델
+logs/
+outputs/
+runs/
+wandb/
+*.pt
+*.pth
+*.onnx
+*.ckpt
+events.out.tfevents.*
+videos/
+*.mp4
+
+# Isaac Sim / Omniverse 캐시
+.cache/
+kit_cache/
+.nvidia-omniverse/
+*.tmp
+
+# 환경 변수 / 시크릿
+.env
+.env.*
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
