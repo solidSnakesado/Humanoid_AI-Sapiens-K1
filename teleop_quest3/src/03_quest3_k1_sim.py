@@ -1,6 +1,9 @@
 """Quest 3 컨트롤러 -> K1 MuJoCo (시뮬레이션 전용). Grip을 누르는 동안만 팔이 움직임.
 T자 자세에서 양쪽 검지 트리거를 함께 눌러 보정(Grip은 뗀 상태).
+녹화: 오른손 A 버튼 시작·종료(저장), 오른손 B 버튼 방금 녹화 취소·삭제.
 실행: python 03_quest3_k1_sim.py  |  자체 점검: python 03_quest3_k1_sim.py --test"""
+import atexit
+import signal
 import sys
 import threading
 import time
@@ -13,6 +16,7 @@ from vuer import Vuer, VuerSession
 from vuer.schemas import MotionControllers
 
 from k1_ik import ARM, DT, LIMITS, MAX_STEP, R_HAND_T, SIDES, ArmIK
+from k1_recorder import DATA_DIR, EpisodeRecorder
 
 HUMAN_HALF_SHOULDER = 0.19  # m, shortcut: 평균 어깨 반너비 고정값, 자세가 어긋나면 측정값으로 바꿀 것
 MIN_HALF_XY = 0.35  # m, 양손 수평 간격 최소 0.70m (어깨폭 0.38m보다 넓고, 팔을 약간 굽히거나 앞으로 둬도 허용)
@@ -24,7 +28,7 @@ SLEW = 0.01  # Grip 직후 목표가 내 팔 위치까지 가는 속도 (m/step 
 STALE = 0.2  # 이 시간(초) 동안 새 데이터가 없으면 Grip 해제로 간주
 # WebXR(x 오른쪽, y 위, -z 앞) -> 로봇(x 앞, y 왼쪽, z 위)
 R = np.array([[0, 0, -1], [-1, 0, 0], [0, 1, 0]])
-latest = {s: (None, False, 0.0, False, None) for s in SIDES}  # (위치, grip, 수신 시각, trigger, 회전3x3)
+latest = {s: (None, False, 0.0, False, None, False, False) for s in SIDES}  # (위치, grip, 시각, trigger, 회전, A, B)
 
 
 def orthonormal(rot):
@@ -46,9 +50,12 @@ async def on_move(event, session):
         valid = m4 is not None and np.isfinite(m4).all()
         pos = m4[:3, 3] if valid else None
         rot_xr = orthonormal(m4[:3, :3]) if valid else None
-        grip = valid and isinstance(state, dict) and bool(state.get("squeeze"))
-        trigger = valid and isinstance(state, dict) and bool(state.get("trigger"))
-        latest[side] = (pos, grip, time.monotonic(), trigger, rot_xr)
+        is_dict = valid and isinstance(state, dict)
+        grip = is_dict and bool(state.get("squeeze"))
+        trigger = is_dict and bool(state.get("trigger"))
+        a_btn = is_dict and bool(state.get("aButton"))
+        b_btn = is_dict and bool(state.get("bButton"))
+        latest[side] = (pos, grip, time.monotonic(), trigger, rot_xr, a_btn, b_btn)
 
 
 class ShoulderMap:
@@ -126,9 +133,11 @@ class ShoulderMap:
 
 
 class Teleop:
-    def __init__(self, ik):
+    def __init__(self, ik, data_dir=DATA_DIR):
         self.ik, self.map = ik, ShoulderMap(ik)
+        self.recorder = EpisodeRecorder(ik, data_dir=data_dir, half_shoulder=HUMAN_HALF_SHOULDER)
         self.goal, self.caught, self.pressed = {}, set(), False
+        self.prev_a, self.prev_b = False, False
         self.last_uncal_warn = -WARN_INTERVAL
         self.last_untracked_warn = -WARN_INTERVAL
 
@@ -154,6 +163,18 @@ class Teleop:
                 print(f"보정 대기: {missing} 컨트롤러 추적이 끊겨 있습니다 (양손이 시야에 들어오게 살짝 앞으로)", flush=True)
         self.pressed = both
 
+        # 오른손 A 버튼: 녹화 시작/종료(눌림 에지), 오른손 B 버튼: 진행 중 또는 방금 저장한 녹화 폐기
+        a_now = fresh["right"] and len(snap["right"]) > 5 and bool(snap["right"][5])
+        b_now = fresh["right"] and len(snap["right"]) > 6 and bool(snap["right"][6])
+        if a_now and not self.prev_a:
+            if not self.recorder.recording:
+                self.recorder.start(now, self.map.human)
+            else:
+                self.recorder.stop_and_save(sync=False)
+        if b_now and not self.prev_b:
+            self.recorder.discard()
+        self.prev_a, self.prev_b = a_now, b_now
+
         if self.map.human is None and any(grips.values()) and now - self.last_uncal_warn >= WARN_INTERVAL:
             self.last_uncal_warn = now
             print("미보정 상태라 팔이 움직이지 않습니다. Grip을 뗀 뒤 T자 자세로 양손 검지 트리거를 함께 당겨 보정하세요.", flush=True)
@@ -177,22 +198,30 @@ class Teleop:
             rot_xr = snap[side][4] if len(snap[side]) > 4 else None
             rot_tgt = self.map.target_rot(side, rot_xr)
             targets[side] = (self.goal[side], rot_tgt) if rot_tgt is not None else self.goal[side]
-        return self.ik.step(targets), targets
+
+        state_arm = np.concatenate([self.ik.q_cmd[ARM["left"]], self.ik.q_cmd[ARM["right"]]]).copy()
+        q = self.ik.step(targets)
+        if self.recorder.recording:
+            action_arm = np.concatenate([q[ARM["left"]], q[ARM["right"]]]).copy()
+            self.recorder.record_step(now, snap, fresh, grips, targets, state_arm, action_arm)
+        return q, targets
 
 
-def control_loop(ik):
-    data = mujoco.MjData(ik.model)
-    teleop = Teleop(ik)
+def control_loop(teleop):
+    data = mujoco.MjData(teleop.ik.model)
     was = []
-    with mujoco.viewer.launch_passive(ik.model, data) as viewer:
-        while viewer.is_running():
-            data.qpos[:], targets = teleop.step()
-            mujoco.mj_forward(ik.model, data)  # 키네마틱 모드 (토크 제어 없음)
-            viewer.sync()
-            if list(targets) != was:
-                was = list(targets)
-                print("움직이는 팔:", was or "없음 (정지)", flush=True)
-            time.sleep(DT)
+    try:
+        with mujoco.viewer.launch_passive(teleop.ik.model, data) as viewer:
+            while viewer.is_running():
+                data.qpos[:], targets = teleop.step()
+                mujoco.mj_forward(teleop.ik.model, data)  # 키네마틱 모드 (토크 제어 없음)
+                viewer.sync()
+                if list(targets) != was:
+                    was = list(targets)
+                    print("움직이는 팔:", was or "없음 (정지)", flush=True)
+                time.sleep(DT)
+    finally:
+        teleop.recorder.flush_on_exit()
     print("뷰어가 닫혔습니다. Ctrl+C로 서버를 종료하세요.", flush=True)
 
 
@@ -383,5 +412,18 @@ if __name__ == "__main__":
                 await asyncio.sleep(1)
 
         import asyncio
-        threading.Thread(target=control_loop, args=(ArmIK(),), daemon=True).start()
-        app.spawn(start=True)(session_main)
+        teleop = Teleop(ArmIK())
+        atexit.register(teleop.recorder.flush_on_exit)
+
+        def _handle_signal(signum, _frame):
+            teleop.recorder.flush_on_exit()
+            raise SystemExit(0)
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, _handle_signal)
+
+        threading.Thread(target=control_loop, args=(teleop,), daemon=True).start()
+        try:
+            app.spawn(start=True)(session_main)
+        finally:
+            teleop.recorder.flush_on_exit()

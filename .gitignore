@@ -36,8 +36,10 @@ key.pem
 *.pem
 *.key
 
-# 외부 로봇 모델 저장소 (별도 클론)
+# 외부 로봇 모델 저장소 및 녹화 데이터 (별도 관리)
 ai_sapiens/
+data/
+*.npz
 
 # IDE / OS
 .vscode/
