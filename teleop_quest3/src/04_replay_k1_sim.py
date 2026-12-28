@@ -150,7 +150,7 @@ def test():
         assert ep_data["tracked_left"].all() and ep_data["tracked_right"].all()
         assert np.isfinite(ep_data["target_left_pos"][:25]).all()
         assert np.isnan(ep_data["target_left_pos"][25:]).all()
-        assert meta["unit"] == "rad" and meta["record_hz"] == round(1.0 / DT, 3)
+        assert meta["unit"] == "rad" and meta["target_hz"] == round(1.0 / DT, 3) and meta["record_hz"] > 0
         assert meta["calibration"] is not None and len(meta["joint_names"]) == 10
         assert meta["robot_model_version"] != ""
 

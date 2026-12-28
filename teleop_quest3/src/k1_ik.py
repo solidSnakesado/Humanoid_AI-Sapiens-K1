@@ -16,8 +16,8 @@ SIDES = ("left", "right")
 ARM = {"left": slice(20, 25), "right": slice(25, 30)}  # qpos 인덱스
 # 월드 좌표 작업 공간 (m): [최소, 최대]
 LIMITS = {
-    "left": np.array([[0.10, 0.08, 0.70], [0.40, 0.55, 1.50]]),
-    "right": np.array([[0.10, -0.55, 0.70], [0.40, -0.08, 1.50]]),
+    "left": np.array([[0.10, 0.08, 0.70], [0.42, 0.55, 1.50]]),
+    "right": np.array([[0.10, -0.55, 0.70], [0.42, -0.08, 1.50]]),
 }
 DT, EMA, MAX_STEP = 0.02, 0.25, 0.06  # 50Hz, rad/step (3.0 rad/s)
 ELBOW_HINT_COST = 0.25  # 손 위치(1.0) 대비 보조 가중치: 전완 방향에 맞춰 팔꿈치 위치 유도
@@ -60,10 +60,21 @@ class ArmIK:
         data = mujoco.MjData(self.model)
         data.qpos[:] = q
         mujoco.mj_forward(self.model, data)
+        self.shoulder_pos = {
+            s: data.xanchor[self.model.joint(f"{s}_shoulder_roll_joint").id].copy() for s in SIDES
+        }
         self.forearm_len = {
             s: float(np.linalg.norm(data.site(f"{s}_hand_site").xpos - data.xpos[self.model.body(f"{s}_elbow_link").id]))
             for s in SIDES
         }
+        self.arm_reach = {}
+        for s in SIDES:
+            dists = []
+            for elbow in np.linspace(*self.model.joint(f"{s}_elbow_joint").range, 40):
+                data.qpos[ARM[s]] = [0, 0, 0, elbow, 0]
+                mujoco.mj_forward(self.model, data)
+                dists.append(np.linalg.norm(data.site(f"{s}_hand_site").xpos - self.shoulder_pos[s]))
+            self.arm_reach[s] = float(max(dists))
 
         self.hands = {s: mink.FrameTask(f"{s}_hand_site", "site", position_cost=1.0,
                                         orientation_cost=0.0, lm_damping=1.0) for s in SIDES}
@@ -111,16 +122,23 @@ class ArmIK:
                 if rot_raw is not None:
                     rot = np.asarray(rot_raw, dtype=float)
                     if rot.shape == (3, 3) and np.isfinite(rot).all():
+                        # 팔을 거의 다 뻗은 구간(신전률 0.80~0.96)에서는 팔꿈치 힌트를 0으로 감쇠해 손목 흔들림이 팔꿈치 펴짐을 방해하지 않게 함
+                        ext = float(np.linalg.norm(clipped - self.shoulder_pos[side])) / max(self.arm_reach[side], 1e-6)
+                        hint_w = ELBOW_HINT_COST * float(np.clip((0.96 - ext) / (0.96 - 0.80), 0.0, 1.0))
+                        self.elbows[side].set_position_cost(hint_w)
                         el_hint = clipped - self.forearm_len[side] * rot[:, 0]
                         self.elbows[side].set_target(mink.SE3.from_translation(el_hint))
                         rots[side] = rot
                     else:
+                        self.elbows[side].set_position_cost(ELBOW_HINT_COST)
                         self.elbows[side].set_target_from_configuration(self.config)
                 else:
+                    self.elbows[side].set_position_cost(ELBOW_HINT_COST)
                     self.elbows[side].set_target_from_configuration(self.config)
                 active.append(side)
             else:
                 self.hands[side].set_target_from_configuration(self.config)
+                self.elbows[side].set_position_cost(ELBOW_HINT_COST)
                 self.elbows[side].set_target_from_configuration(self.config)
         vel = mink.solve_ik(self.config, self.tasks, DT, "daqp", damping=1e-3,
                             limits=self.limits, constraints=self.freeze)
@@ -265,6 +283,28 @@ def test():
                 ang = float(np.degrees(np.arccos(np.clip(np.dot(fdir, wp[s][1][:, 0]), -1, 1))))
                 assert ang < 20.0, f"{tag} {s} 전완 안쪽 내리기 각도 오차 과대: {ang:.1f}deg"
                 print(f"{tag:10s} {s:5s} 오차={err * 100:.1f}cm 전완각도오차={ang:.1f}° 팔꿈치={el.round(3)} q_yaw={ik3.q_cmd[ARM[s]][2]:+.2f}")
+
+    # 좌/우 단독 + 양팔 동시 앞으로 나란히(손목 ±30° 흔들림 포함) 팔꿈치 펴짐 검증
+    fwd_base = {
+        "left": (np.array([0.42, 0.147, 1.114]), rot_z(-np.pi / 2) @ R_HAND_T["left"]),
+        "right": (np.array([0.42, -0.147, 1.114]), rot_z(np.pi / 2) @ R_HAND_T["right"]),
+    }
+    for tilt_deg in (0, -30, 30):
+        fwd_wobble = {
+            s: (fwd_base[s][0], rot_y(np.radians(tilt_deg)) @ fwd_base[s][1]) for s in SIDES
+        }
+        for tag, wp in ((f"fwd_L_{tilt_deg:+d}", {"left": fwd_wobble["left"]}),
+                        (f"fwd_R_{tilt_deg:+d}", {"right": fwd_wobble["right"]}),
+                        (f"fwd_B_{tilt_deg:+d}", fwd_wobble)):
+            ik_f = ArmIK()
+            for _ in range(250):
+                ik_f.step(wp)
+            for s in wp:
+                el_q = float(ik_f.q_cmd[ARM[s]][3])
+                hd = ik_f.hand_pos(s)
+                assert el_q >= 1.30, f"{tag} {s} 팔꿈치 미펴짐: elbow={el_q:.2f}, hand={hd.round(3)}"
+                assert hd[0] >= 0.40, f"{tag} {s} 전방 도달 부족: x={hd[0]:.3f}"
+    print("앞으로 나란히(좌/우/양팔, 손목 ±30° 흔들림) 팔꿈치 펴짐 검증 통과")
 
     # 20회 무작위 비대칭 6DoF 스트레스 테스트 후 복귀(뒤집힘·고착·비대칭 없음)
     rng = np.random.default_rng(3)

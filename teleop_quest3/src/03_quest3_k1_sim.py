@@ -19,6 +19,7 @@ from k1_ik import ARM, DT, LIMITS, MAX_STEP, R_HAND_T, SIDES, ArmIK
 from k1_recorder import DATA_DIR, EpisodeRecorder
 
 HUMAN_HALF_SHOULDER = 0.19  # m, shortcut: 평균 어깨 반너비 고정값, 자세가 어긋나면 측정값으로 바꿀 것
+T_FORWARD_RATIO = 0.32  # T자 보정 시 양손이 해부학적 어깨보다 앞(견갑면·Quest 3 시야, 약 18.5°)에 놓이는 비율(팔길이 대비)
 MIN_HALF_XY = 0.35  # m, 양손 수평 간격 최소 0.70m (어깨폭 0.38m보다 넓고, 팔을 약간 굽히거나 앞으로 둬도 허용)
 MAX_HALF_XY = 1.20  # m, 양손 수평 간격 최대 2.40m (추적 튀는 값 차단)
 MAX_DZ = 0.35  # m, 양손 높이차 최대 0.35m (VR 착용 시 보이지 않는 양손의 자연스러운 비대칭 허용)
@@ -108,8 +109,10 @@ class ShoulderMap:
         x = np.cross(y, [0.0, 0.0, 1.0])  # 사람의 정면 방향
         rot = np.array([x, y, [0.0, 0.0, 1.0]])  # 사람 좌표 -> 로봇 좌표
         mid = (l + r) / 2.0
-        shoulders = {"left": mid + HUMAN_HALF_SHOULDER * y, "right": mid - HUMAN_HALF_SHOULDER * y}
         arm = half_3d - HUMAN_HALF_SHOULDER
+        # T자 자세에서 손이 어깨보다 약간 앞에 놓이는 오프셋을 보정해 앞으로 나란히 시 팔꿈치가 완전히 펴지게 함
+        sh_center = mid - (T_FORWARD_RATIO * arm) * x
+        shoulders = {"left": sh_center + HUMAN_HALF_SHOULDER * y, "right": sh_center - HUMAN_HALF_SHOULDER * y}
         r_offset = {}
         for side, r_xr in (("left", left_rot), ("right", right_rot)):
             if r_xr is not None:
@@ -212,6 +215,7 @@ def control_loop(teleop):
     was = []
     try:
         with mujoco.viewer.launch_passive(teleop.ik.model, data) as viewer:
+            next_t = time.monotonic()
             while viewer.is_running():
                 data.qpos[:], targets = teleop.step()
                 mujoco.mj_forward(teleop.ik.model, data)  # 키네마틱 모드 (토크 제어 없음)
@@ -219,7 +223,12 @@ def control_loop(teleop):
                 if list(targets) != was:
                     was = list(targets)
                     print("움직이는 팔:", was or "없음 (정지)", flush=True)
-                time.sleep(DT)
+                next_t += DT
+                now = time.monotonic()
+                if next_t > now:
+                    time.sleep(next_t - now)
+                elif now - next_t > DT:
+                    next_t = now
     finally:
         teleop.recorder.flush_on_exit()
     print("뷰어가 닫혔습니다. Ctrl+C로 서버를 종료하세요.", flush=True)
@@ -283,20 +292,20 @@ def test():
                 "right": xr_rot("right", rot_x(-np.pi / 2) @ R_HAND_T["right"]),
             },
             "fwd": {
-                "left": xr_rot("left", rot_z(-np.pi / 2) @ R_HAND_T["left"]),
-                "right": xr_rot("right", rot_z(np.pi / 2) @ R_HAND_T["right"]),
+                "left": xr_rot("left", rot_y(np.radians(-25)) @ rot_z(-np.pi / 2) @ R_HAND_T["left"]),
+                "right": xr_rot("right", rot_y(np.radians(25)) @ rot_z(np.pi / 2) @ R_HAND_T["right"]),
             },
             "extreme": {s: xr_rot(s, R_HAND_T[s]) for s in SIDES},
         }
         pts = {
             "T": {"left": turn @ [-0.79, 1.40, 0.0], "right": turn @ [0.79, 1.40, 0.0]},
             "T_relaxed": {"left": turn @ [-0.46, 1.48, -0.15], "right": turn @ [0.46, 1.28, -0.15]},
-            "fold": {"left": turn @ [-0.19, 1.55, -0.24], "right": turn @ [0.19, 1.55, -0.24]},
-            "fold_asym": {"left": turn @ [-0.16, 1.68, -0.22], "right": turn @ [0.16, 1.54, -0.22]},
-            "inward_down": {"left": turn @ [-0.10, 1.17, -0.27], "right": turn @ [0.10, 1.17, -0.27]},
-            "horiz_chest": {"left": turn @ [-0.10, 1.38, -0.26], "right": turn @ [0.10, 1.38, -0.26]},
+            "fold": {"left": turn @ [-0.19, 1.55, -0.05], "right": turn @ [0.19, 1.55, -0.05]},
+            "fold_asym": {"left": turn @ [-0.16, 1.68, -0.03], "right": turn @ [0.16, 1.54, -0.03]},
+            "inward_down": {"left": turn @ [-0.10, 1.17, -0.08], "right": turn @ [0.10, 1.17, -0.08]},
+            "horiz_chest": {"left": turn @ [-0.10, 1.38, -0.07], "right": turn @ [0.10, 1.38, -0.07]},
             "up": {"left": turn @ [-0.19, 2.00, 0.0], "right": turn @ [0.19, 2.00, 0.0]},
-            "fwd": {"left": turn @ [-0.19, 1.40, -0.60], "right": turn @ [0.19, 1.40, -0.60]},
+            "fwd": {"left": turn @ [-0.19, 1.40, -0.43], "right": turn @ [0.19, 1.40, -0.43]},
             "close": {"left": turn @ [-0.08, 1.30, -0.25], "right": turn @ [0.08, 1.30, -0.25]},
             "tilted_bad": {"left": turn @ [-0.55, 1.75, 0.0], "right": turn @ [0.55, 1.15, 0.0]},
             "extreme": {"left": turn @ [-2.0, 3.0, -2.0], "right": turn @ [2.0, 3.0, -2.0]},
@@ -360,6 +369,8 @@ def test():
             err = np.linalg.norm(got - want)
             print(f"{name:11s} {s:5s} 손={got.round(3)} 팔꿈치={el.round(3)} 목표={want.round(3)} 오차={err * 100:.1f}cm")
             assert err < 0.04, f"{name} {s} 목표 오차 과대: {err:.3f}m"
+            if name == "fwd":
+                assert q[ARM[s]][3] >= 1.25, f"fwd {s} 팔꿈치 미펴짐: elbow={q[ARM[s]][3]:.2f}"
             if name in ("T", "fwd", "up", "fold", "fold_asym"):
                 assert el[2] < got[2], f"{name} {s} 팔꿈치 뒤집힘: elbow_z={el[2]:.3f} >= hand_z={got[2]:.3f}"
             if name == "horiz_chest":
@@ -376,7 +387,7 @@ def test():
             sym = max(abs(ql[0] - qr[0]), abs(ql[1] + qr[1]), abs(ql[2] + qr[2]), abs(ql[3] - qr[3]))
             assert sym < 0.05, f"{name} 좌우 비대칭: {sym:.3f}"
 
-    # 5. 한쪽 팔만 Grip으로 전완 수평 자세 (반대쪽 팔 정지 유지 확인)
+    # 5. 한쪽 팔만 Grip으로 전완 수평 및 앞으로 나란히 자세 (반대쪽 팔 정지 유지 확인)
     q_before = ik.q_cmd.copy()
     q_l = feed(p30["horiz_chest"], r30["horiz_chest"], grip={"left": True, "right": False}, n=250)
     assert np.allclose(q_l[ARM["right"]], q_before[ARM["right"]]), "왼팔 Grip 중 오른팔이 움직임"
@@ -384,6 +395,12 @@ def test():
     q_r = feed(p30["horiz_chest"], r30["horiz_chest"], grip={"left": False, "right": True}, n=250)
     assert np.allclose(q_r[ARM["left"]], q_l[ARM["left"]]), "오른팔 Grip 중 왼팔이 움직임"
     assert ik.elbow_pos("right")[2] >= 1.03, "오른팔 단독 전완 수평 팔꿈치 높이 부족"
+    q_fl = feed(p30["fwd"], r30["fwd"], grip={"left": True, "right": False}, n=250)
+    assert np.allclose(q_fl[ARM["right"]], q_r[ARM["right"]]), "왼팔 fwd 중 오른팔이 움직임"
+    assert q_fl[ARM["left"]][3] >= 1.25, f"왼팔 단독 fwd 팔꿈치 미펴짐: {q_fl[ARM['left']][3]:.2f}"
+    q_fr = feed(p30["fwd"], r30["fwd"], grip={"left": False, "right": True}, n=250)
+    assert np.allclose(q_fr[ARM["left"]], q_fl[ARM["left"]]), "오른팔 fwd 중 왼팔이 움직임"
+    assert q_fr[ARM["right"]][3] >= 1.25, f"오른팔 단독 fwd 팔꿈치 미펴짐: {q_fr[ARM['right']][3]:.2f}"
 
     # 6. 작업 공간 클램핑 + Grip 해제 정지 + 하체/허리 고정
     q_ext = feed(p30["extreme"], r30["extreme"], grip=True, n=200)

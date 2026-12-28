@@ -117,7 +117,7 @@ class EpisodeRecorder:
         self.static_meta = {
             "joint_names": self.joint_names,
             "unit": "rad",
-            "record_hz": round(1.0 / DT, 3),
+            "target_hz": round(1.0 / DT, 3),
             "dt": float(DT),
             "robot_model_version": ai_sapiens_commit(),
             "scene_relpath": SCENE_RELPATH,
@@ -200,11 +200,16 @@ class EpisodeRecorder:
         if not frames:
             print("■ 녹화 종료: 저장할 프레임이 없습니다", flush=True)
             return None
+        dur = float(frames[-1]["t"] - frames[0]["t"]) if len(frames) > 1 else 0.0
+        actual_hz = round((len(frames) - 1) / dur, 2) if (len(frames) > 1 and dur > 1e-3) else self.static_meta["target_hz"]
+        mean_dt = round(dur / (len(frames) - 1), 5) if (len(frames) > 1 and dur > 1e-3) else float(DT)
         meta = {
             **self.static_meta,
+            "record_hz": actual_hz,
+            "actual_dt_mean_s": mean_dt,
             "started_at": started_at,
             "num_steps": len(frames),
-            "duration_s": round(float(frames[-1]["t"]), 3),
+            "duration_s": round(dur, 3),
             "calibration": calibration,
         }
         out_path = self._next_path(stamp)
