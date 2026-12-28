@@ -28,9 +28,16 @@ kit_cache/
 .nvidia-omniverse/
 *.tmp
 
-# 환경 변수 / 시크릿
+# 환경 변수 / 시크릿 / TLS 인증서
 .env
 .env.*
+certs/
+key.pem
+*.pem
+*.key
+
+# 외부 로봇 모델 저장소 (별도 클론)
+ai_sapiens/
 
 # IDE / OS
 .vscode/
