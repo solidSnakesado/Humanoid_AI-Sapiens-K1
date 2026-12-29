@@ -1,0 +1,76 @@
+# 안전 레벨 설정 (설계안 §3.4, 사용자 확정 D3: L1 값). 값 출처 표기:
+#  [공식] 로보티스 저장소 값, [시뮬] k1_ik.py/03 값, [제안] 사용자 승인된 제안값.
+common:
+  control_rate_hz: 100          # [제안] 안전 루프 100 Hz (프런트엔드 50 Hz 선형 업샘플)
+  frontend_rate_hz: 50          # [시뮬] DT=0.02
+  ramp_seconds: 3.0             # [공식] ReadyPose duration 3.0 s
+  handover_seconds: 1.0         # [제안] Damping 동일 프레임 구간
+  damping_kd: 3.0               # [공식] k1_config.yaml damping 3.0
+  soft_limit_factor: 0.9        # [공식] 저장소 규칙 soft_joint_pos_limit_factor
+  soft_exceed_margin: 0.1       # [제안] soft 한계 초과 허용(rad) → 초과 시 DAMP
+  kd_min: 1.0                   # [제안] 최종 검증: kd 하한
+  capture: {duration_s: 0.5, min_samples: 20, max_abs_velocity: 0.05}   # [제안]
+  joint_states: {freeze_s: 0.1, damp_s: 0.5, min_consecutive: 20}       # damp_s=[공식] joint_states_timeout 0.5
+  rc: {freeze_s: 0.15, damp_s: 0.3, tick_freeze_s: 0.1}                 # [제안] 지터(50ms)의 2~3배
+  frontend: {freeze_s: 0.1, heartbeat_hold_s: 0.5}                      # [제안]
+  collision: {d_block: 0.02, d_slow: 0.04, sweep_points: 5, block_hold_latch_s: 1.0}  # [제안]
+  trip: {tracking_hold_s: 0.2, velocity_factor: 1.5, velocity_samples: 3}
+  loop_overrun_factor: 3.0      # 주기의 3배 초과 시 DAMP
+  damping_switch: {channel: 7, rc_us: 1000, tolerance: 50}   # [공식] radiomaster_pocket.yaml CH7=1000 → Damping
+  # Damping 자연 늘어짐 탈출 (사용자 승인 안 B): 아래 관절만 몸 쪽 캡처·트립 한계를 하드 한계(-hard_tolerance)까지 허용하고,
+  # 게인 램프(ramp_seconds) 동안 target 까지 바깥으로만 벌린다(이미 더 벌어져 있으면 유지). 부호 = 바깥 방향.
+  rest_escape:
+    hard_tolerance: 0.02        # [제안] 하드 한계 밖 측정 허용 겸 램프 중 가동범위 경계의 센서 떨림 허용(rad)
+    target: {left_shoulder_roll_joint: 0.25, right_shoulder_roll_joint: -0.25}   # [공식] ReadyPose 어깨 roll
+  # 시뮬 관절 오버라이드: k1_ik.py L49-L52 (이름 기반 사본, 시뮬 파일은 수정하지 않음)
+  sim_override:
+    left_shoulder_pitch_joint: [-3.0, 0.6]
+    left_shoulder_roll_joint: [0.0, 1.5]
+    left_shoulder_yaw_joint: [-1.8, 0.35]
+    left_elbow_joint: [-0.7854, 1.45]
+    right_shoulder_pitch_joint: [-3.0, 0.6]
+    right_shoulder_roll_joint: [-1.5, 0.0]
+    right_shoulder_yaw_joint: [-0.35, 1.8]
+    right_elbow_joint: [-0.7854, 1.45]
+  # 시뮬 작업 공간 LIMITS (k1_ik.py L19-L20, 월드 좌표, pelvis z0=0.7955) → pelvis 기준으로 재정의해 사용
+  sim_workspace_world:
+    left: {min: [0.10, 0.08, 0.70], max: [0.42, 0.55, 1.50]}
+    right: {min: [0.10, -0.55, 0.70], max: [0.42, -0.08, 1.50]}
+  sim_pelvis_z0: 0.7955
+levels:
+  L1:   # 첫 시험: 한 팔, 0.3 rad/s
+    max_active_arms: 1
+    v_max: 0.3
+    a_max: 1.2
+    range_from_start: 0.30
+    wrist_abs_limit: null       # L1/L2는 range_from_start가 손목에도 적용
+    delta_cmd: 0.25
+    delta_fault: 0.40
+    workspace_box: {mode: ready_hand, radius: 0.10}
+  L2:
+    max_active_arms: 2
+    v_max: 0.75
+    a_max: 3.0
+    range_from_start: 0.80
+    wrist_abs_limit: null
+    delta_cmd: 0.30
+    delta_fault: 0.40
+    workspace_box: {mode: ready_hand, radius: 0.20}
+  L3:
+    max_active_arms: 2
+    v_max: 1.5
+    a_max: 6.0
+    range_from_start: null
+    wrist_abs_limit: 1.57
+    delta_cmd: 0.40
+    delta_fault: 0.40
+    workspace_box: {mode: sim_limits}
+  L4:   # 시뮬 동등 (3단계 이후 게인 재조정 필요: kd=10이면 3 rad/s 추종 불가)
+    max_active_arms: 2
+    v_max: 3.0
+    a_max: 12.0
+    range_from_start: null
+    wrist_abs_limit: 2.827
+    delta_cmd: 0.50
+    delta_fault: 0.40
+    workspace_box: {mode: sim_limits}

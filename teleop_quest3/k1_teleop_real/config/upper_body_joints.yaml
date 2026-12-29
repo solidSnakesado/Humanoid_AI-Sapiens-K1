@@ -1,0 +1,14 @@
+# 상체 10관절 "이름"만 정의한다 (번호/슬라이스 사용 금지).
+# 출처: ai_sapiens_bringup/config/k1_rev1/k1_rev1_controllers.yaml 의 joints 이름.
+left:
+  - left_shoulder_pitch_joint
+  - left_shoulder_roll_joint
+  - left_shoulder_yaw_joint
+  - left_elbow_joint
+  - left_wrist_roll_joint
+right:
+  - right_shoulder_pitch_joint
+  - right_shoulder_roll_joint
+  - right_shoulder_yaw_joint
+  - right_elbow_joint
+  - right_wrist_roll_joint
