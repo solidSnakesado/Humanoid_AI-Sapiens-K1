@@ -1,0 +1,346 @@
+[
+ {
+  "ok": true,
+  "reason": null,
+  "max_bow": 51.84938666891416,
+  "ankle_use": 0.029388202102960344,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.003167128677961409,
+  "z": 0.7278592745819816,
+  "color": "blue",
+  "side": "left"
+ },
+ {
+  "ok": true,
+  "reason": null,
+  "max_bow": 51.918016409694445,
+  "ankle_use": 0.03052522049856151,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.002887249328355407,
+  "z": 0.7199077093410403,
+  "color": "red",
+  "side": "left"
+ },
+ {
+  "ok": true,
+  "reason": null,
+  "max_bow": 54.45170923325652,
+  "ankle_use": 0.03911310882028394,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.0035847786156797262,
+  "z": 0.7020690850100868,
+  "color": "red",
+  "side": "right"
+ },
+ {
+  "ok": false,
+  "reason": "탁자 충돌",
+  "max_bow": 54.638689076880205,
+  "ankle_use": 0.03422411409183546,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.003313515759241171,
+  "table_hit": {
+   "body": "left_wrist_roll_rubber_hand",
+   "is_hand": true,
+   "force_n": 1.7457080433783243,
+   "pos": [
+    0.506115997351068,
+    0.2199645582714843,
+    0.7152683438363621
+   ],
+   "dx_front": 0.16611599735106802,
+   "dz_top": -1.6584576514322436e-06,
+   "frame": 201
+  },
+  "z": 0.7152700022940135,
+  "color": "blue",
+  "side": "left"
+ },
+ {
+  "ok": false,
+  "reason": "목표 구역 미도달(시간 초과)",
+  "max_bow": 55.48085823173195,
+  "ankle_use": 0.030207235409857043,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.003010071034685726,
+  "z": 0.6735233773898518,
+  "color": "blue",
+  "side": "right"
+ },
+ {
+  "ok": false,
+  "reason": "탁자 충돌",
+  "max_bow": 55.75416825137001,
+  "ankle_use": 0.029086830480131106,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.0032827849440234588,
+  "table_hit": {
+   "body": "left_wrist_roll_rubber_hand",
+   "is_hand": true,
+   "force_n": 1.5866615651563991,
+   "pos": [
+    0.4814567099380058,
+    0.16545491774011195,
+    0.6825641654666494
+   ],
+   "dx_front": 0.1414567099380058,
+   "dz_top": -9.902584344856358e-06,
+   "frame": 194
+  },
+  "z": 0.6825740680509943,
+  "color": "red",
+  "side": "left"
+ },
+ {
+  "ok": false,
+  "reason": "다른 색 접촉",
+  "max_bow": 55.71566647501865,
+  "ankle_use": 0.030342638194865632,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.0030120273678764346,
+  "z": 0.6935899595194673,
+  "color": "red",
+  "side": "right"
+ },
+ {
+  "ok": false,
+  "reason": "다른 색 접촉",
+  "max_bow": 53.16358678221089,
+  "ankle_use": 0.031390447440480924,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.0030560711233392907,
+  "z": 0.7036137050039398,
+  "color": "red",
+  "side": "left"
+ },
+ {
+  "ok": false,
+  "reason": "탁자 충돌",
+  "max_bow": 49.76685857588268,
+  "ankle_use": 0.03257252907166222,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.003566402654617693,
+  "table_hit": {
+   "body": "right_wrist_roll_rubber_hand",
+   "is_hand": false,
+   "force_n": 5.340798253072208,
+   "pos": [
+    0.34000084864800506,
+    -0.1924051730099552,
+    0.770442182891677
+   ],
+   "dx_front": 8.486480050362566e-07,
+   "dz_top": -2.7597946342661217e-06,
+   "frame": 192
+  },
+  "z": 0.7704449426863113,
+  "color": "red",
+  "side": "right"
+ },
+ {
+  "ok": true,
+  "reason": null,
+  "max_bow": 55.73515641981528,
+  "ankle_use": 0.03725642558510464,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.003402408615850585,
+  "z": 0.6673581247564225,
+  "color": "red",
+  "side": "left"
+ },
+ {
+  "ok": true,
+  "reason": null,
+  "max_bow": 56.89277103129489,
+  "ankle_use": 0.036086980920082896,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.0034211986925877166,
+  "z": 0.6606511733986152,
+  "color": "red",
+  "side": "right"
+ },
+ {
+  "ok": false,
+  "reason": "탁자 충돌",
+  "max_bow": 50.50743891211424,
+  "ankle_use": 0.03219605742626295,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.003100430907441859,
+  "table_hit": {
+   "body": "left_wrist_roll_rubber_hand",
+   "is_hand": false,
+   "force_n": 10.867073089025961,
+   "pos": [
+    0.3400019368982238,
+    0.20357504991004224,
+    0.7610532466618429
+   ],
+   "dx_front": 1.936898223753314e-06,
+   "dz_top": -6.886148653406643e-06,
+   "frame": 202
+  },
+  "z": 0.7610601328104963,
+  "color": "blue",
+  "side": "right"
+ },
+ {
+  "ok": true,
+  "reason": null,
+  "max_bow": 57.282337700795736,
+  "ankle_use": 0.030474904539144754,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.002939249081516186,
+  "z": 0.6500713068961249,
+  "color": "blue",
+  "side": "left"
+ },
+ {
+  "ok": false,
+  "reason": "다른 색 접촉",
+  "max_bow": 48.23460467333329,
+  "ankle_use": 0.03654636990827484,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.004189988584855881,
+  "z": 0.7884056284119143,
+  "color": "red",
+  "side": "right"
+ },
+ {
+  "ok": true,
+  "reason": null,
+  "max_bow": 50.69687079364996,
+  "ankle_use": 0.02866293569279706,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.0027013878879727227,
+  "z": 0.7516901523914955,
+  "color": "blue",
+  "side": "left"
+ },
+ {
+  "ok": false,
+  "reason": "탁자 충돌",
+  "max_bow": 51.37978725781368,
+  "ankle_use": 0.03545176783955797,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.003599303576054789,
+  "table_hit": {
+   "body": "right_wrist_roll_rubber_hand",
+   "is_hand": true,
+   "force_n": 1.2951380263129946,
+   "pos": [
+    0.5068084218771627,
+    -0.21355826485289137,
+    0.777411017084259
+   ],
+   "dx_front": 0.16680842187716266,
+   "dz_top": -0.00011064766932600278,
+   "frame": 182
+  },
+  "z": 0.777521664753585,
+  "color": "blue",
+  "side": "right"
+ },
+ {
+  "ok": true,
+  "reason": null,
+  "max_bow": 52.310246852971595,
+  "ankle_use": 0.028948308195567377,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.0027483510864964606,
+  "z": 0.7422331817696448,
+  "color": "red",
+  "side": "left"
+ },
+ {
+  "ok": false,
+  "reason": "탁자 충돌",
+  "max_bow": 48.631015192382485,
+  "ankle_use": 0.032258703824391104,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.0035151784972750413,
+  "table_hit": {
+   "body": "right_wrist_roll_rubber_hand",
+   "is_hand": true,
+   "force_n": 3.2002531026581114,
+   "pos": [
+    0.526779018049682,
+    -0.219999998436407,
+    0.7929023266359487
+   ],
+   "dx_front": 0.18677901804968194,
+   "dz_top": -1.1666803285681482e-06,
+   "frame": 170
+  },
+  "z": 0.7929034933162773,
+  "color": "blue",
+  "side": "right"
+ },
+ {
+  "ok": false,
+  "reason": "탁자 충돌",
+  "max_bow": 53.790700600855615,
+  "ankle_use": 0.025725971076413265,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.002515862216907104,
+  "table_hit": {
+   "body": "left_wrist_roll_rubber_hand",
+   "is_hand": true,
+   "force_n": 2.9812484870620386,
+   "pos": [
+    0.4889251654568696,
+    0.21999676881048724,
+    0.7367573762440385
+   ],
+   "dx_front": 0.14892516545686957,
+   "dz_top": -1.3940977794391074e-07,
+   "frame": 200
+  },
+  "z": 0.7367575156538164,
+  "color": "blue",
+  "side": "right"
+ },
+ {
+  "ok": false,
+  "reason": "탁자 충돌",
+  "max_bow": 51.86007591496522,
+  "ankle_use": 0.031583009362546724,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.003168212491872215,
+  "table_hit": {
+   "body": "left_wrist_roll_rubber_hand",
+   "is_hand": true,
+   "force_n": 2.764408821671288,
+   "pos": [
+    0.4908253397342792,
+    0.21998676930962224,
+    0.7695535820506076
+   ],
+   "dx_front": 0.1508253397342792,
+   "dz_top": -6.04071665799566e-07,
+   "frame": 180
+  },
+  "z": 0.7695541861222734,
+  "color": "blue",
+  "side": "left"
+ }
+]

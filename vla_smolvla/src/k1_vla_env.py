@@ -248,6 +248,7 @@ class K1VLAEnv:
         m, d = self.m, self.d
         self.frame = 0
         self.reason, self.robot_touched = None, set()  # 물리 스텝마다 누적하는 실패 이유·로봇이 건드린 블록
+        self.table_hit = None  # 탁자 충돌 진단 기록 (판정에는 쓰지 않는다)
         self.stats = dict(ankle_use=0.0, ankle_violation=0, limit_violation=0, max_com_dev=0.0, max_tau=np.zeros(m.nu))
         self.bow_cmd, self.arm_cmd = 0.0, self.ready[self.arm].copy()
         self.target_pose(0.0, self.arm_cmd)
@@ -353,10 +354,17 @@ class K1VLAEnv:
         d = self.d
         if not np.isfinite(d.qpos).all() or not np.isfinite(d.qvel).all():
             return "NaN"
-        for a, b in self._contacts():
+        for i, (a, b) in enumerate(self._contacts()):
             if a == self.floor and self.robot_geom[b] and b not in self.foot_geoms:
                 return "넘어짐(바닥 접촉)"
+            # 고무 손도 차단: 접촉을 허용하면 탁자 반력으로 bow가 67~74°까지 폭주 (30K 평가: 자기 충돌 3, 넘어짐 1)
             if a == self.table and self.robot_geom[b]:
+                c, force = d.contact[i // 2], np.zeros(6)  # _contacts()는 접촉 1건당 순서쌍 2개
+                mujoco.mj_contactForce(self.m, d, i // 2, force)
+                self.table_hit = dict(
+                    body=self.m.body(self.m.geom_bodyid[b]).name, is_hand=bool(b in self.hand_geoms),
+                    force_n=float(force[0]), pos=[float(x) for x in c.pos], dx_front=float(c.pos[0] - TABLE_FRONT),
+                    dz_top=float(c.pos[2] - self.z_table), frame=int(self.frame))
                 return "탁자 충돌"
             if self.robot_geom[a] and self.robot_geom[b]:
                 return "자기 충돌"
@@ -372,8 +380,10 @@ class K1VLAEnv:
         return None
 
     def bow_target(self, block):
-        """블록 중심이 수평 head_cam 광축 아래 AIM_BELOW_AXIS에 오는 숙임각 (이분법, 0~60도)."""
-        lo, hi = 0.0, BOW_MAX
+        """블록 중심이 수평 head_cam 광축 아래 조준각(touch는 AIM_BELOW_AXIS)에 오는 숙임각 (이분법, 0~60도)."""
+        lo, hi, aim = 0.0, BOW_MAX, AIM_BELOW_AXIS
+        if self.task_mode == "push":  # 위 지시 예시의 실측 두 점을 탁자 높이로 보간: 0.80 m 전완 여유 0.74→1.35 cm
+            aim = np.radians(np.interp(block[2] - BLOCK / 2, TABLE_Z, (16.1, 20.0)))
         cam = self.m.camera("head_cam").id
         for _ in range(20):
             mid = (lo + hi) / 2
@@ -381,7 +391,7 @@ class K1VLAEnv:
             mujoco.mj_camlight(self.m, self.plan)
             eye = self.plan.cam_xpos[cam]
             needed = np.arctan2(eye[2] - block[2], block[0] - eye[0])
-            lo, hi = (mid, hi) if needed - mid > AIM_BELOW_AXIS else (lo, mid)
+            lo, hi = (mid, hi) if needed - mid > aim else (lo, mid)
         return lo
 
     def arm_path(self, side, bow, arms0, waypoints, frames, hand_level=False):

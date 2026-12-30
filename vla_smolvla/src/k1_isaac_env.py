@@ -63,6 +63,7 @@ def joint_map(config_names, usd_names):
 
 
 _vec = lambda text: np.array(text.split(), float)
+place_pad = lambda stage, z: stage.GetPrimAtPath("/World/envs/env_0/green_zone").GetAttribute("xformOp:translate").Set((V.GOAL_X, V.GOAL_Y, z + 0.0005))
 
 
 def _rot(axis, angle):
@@ -336,8 +337,7 @@ class K1IsaacEnv:
         self.robot.set_joint_position_target(self._tensor(q), joint_ids=self.ids)
         self.robot.write_joint_effort_limit_to_sim(self._tensor(kin.torque_limits(q)), joint_ids=self.ids)
         self._place(self.scene["table"], [(V.TABLE_FRONT + V.TABLE_BACK) / 2, 0, z_table - V.BLOCK / 2], velocity=False)
-        if self.task_mode == "push":  # 패드를 탁자 윗면으로 이동 (XformPrimView는 Fabric에도 반영)
-            self.scene["green_zone"].set_world_poses(self._tensor(self.origin + [V.GOAL_X, V.GOAL_Y, z_table + 0.0005]))
+        if self.task_mode == "push": place_pad(self.scene.stage, z_table)  # USD 직접 갱신: set_world_poses는 Fabric에만 씀
         for color in V.COLORS:
             sign = 1 if (color == "red") == red_left else -1
             pos = [rng.uniform(*V.BLOCK_X), sign * rng.uniform(*V.BLOCK_Y), z_table + V.BLOCK / 2]

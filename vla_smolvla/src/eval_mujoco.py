@@ -187,6 +187,8 @@ def run_episode(env, policy, color, max_steps, task_mode="touch"):
                   else "접촉 실패(시간 초과)" if hold is None else "접촉 후 유지 시간 부족")
     frames.append(env.render().copy())
     stats = {k: v for k, v in env.stats.items() if np.isscalar(v)}  # MuJoCo의 관절별 max_tau 배열은 제외
+    if table_hit := getattr(env, "table_hit", None):  # K1IsaacEnv에는 없다
+        stats["table_hit"] = table_hit
     return dict(ok=ok, reason=reason, max_bow=float(np.degrees(max_bow)), **stats), frames
 
 
@@ -224,6 +226,10 @@ def report(results, title):
         group = [r for r in results if lo <= r["z"] and (r["z"] < hi or i == len(HEIGHT_BANDS) - 1)]
         lines.append(row(f"높이 {lo:.2f}~{hi:.2f} m", group))
     lines.append(f"실패 사유: {dict(Counter(r['reason'] for r in results if not r['ok'])) or '없음'}")
+    if hits := [r["table_hit"] for r in results if r.get("table_hit")]:
+        hand = sum(h["is_hand"] for h in hits)
+        lines.append(f"탁자 충돌 상세: 고무 손 {hand}건 / 비손 {len(hits) - hand}건, "
+                     f"부위={dict(Counter(h['body'] for h in hits))}")
     lines.append(f"발목 항복 토크 최대 사용률 {max(r['ankle_use'] for r in results) * 100:.0f}%, "
                  f"CoM_x 최대 편차 {max(r['max_com_dev'] for r in results) * 100:.1f} cm")
     return "\n".join(lines)
@@ -245,8 +251,11 @@ def evaluate(env, policy, episodes, seed, max_steps, out, title, on_episode=None
         first.setdefault(label, (f"{label}_ep{index:02d}.mp4", frames))
         if index < 2:
             early.append((f"{label}_ep{index:02d}.mp4", frames))
+        hit = result.get("table_hit")
+        tail = (f" | 충돌={hit['body']}({'손' if hit['is_hand'] else '비손'}) F={hit['force_n']:.1f}N "
+                f"dx={hit['dx_front'] * 100:+.1f}cm dz={hit['dz_top'] * 100:+.1f}cm f={hit['frame']}") if hit else ""
         print(f"[{index + 1}/{episodes}] {'성공' if result['ok'] else '실패: ' + result['reason']} | "
-              f"z={z:.3f} {color} {side} 최대 bow={result['max_bow']:.1f}°", flush=True)
+              f"z={z:.3f} {color} {side} 최대 bow={result['max_bow']:.1f}°{tail}", flush=True)
     for name, frames in (first.values() if len(first) == 2 else early):  # 첫 성공·첫 실패, 한쪽뿐이면 처음 2개
         write_video(out / name, frames)
     text = report(results, title)
