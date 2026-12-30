@@ -2,7 +2,7 @@
 
   게이트(서버 불필요): ~/isaac/env_isaaclab/bin/python src/eval_isaac.py --gate
   평가             : ~/isaac/env_isaaclab/bin/python src/eval_isaac.py --server http://127.0.0.1:8765
-  화면 표시는 --play를 붙인다 (기본은 headless).
+  화면 표시는 --play를 붙인다 (기본은 headless). 녹색 구역 밀기는 --task push.
 """
 
 import argparse
@@ -16,7 +16,7 @@ import numpy as np
 from PIL import Image
 
 from k1_isaac_env import K1IsaacEnv  # mujoco·mink 대체 모듈을 먼저 등록하므로 아래 import보다 앞에 둔다
-from eval_mujoco import eval_args, evaluate, violation
+from eval_mujoco import eval_args, evaluate, out_dir, violation
 from gen_demos import BOW_S, MOVE_S, smooth
 from k1_vla_env import FPS, TABLE_Z
 
@@ -58,8 +58,10 @@ class TargetHUD:
 
     COLORS = {"red": 0xFF0000FF, "blue": 0xFFFF0000}  # omni.ui 색은 0xAABBGGRR (omni/ui/color_utils.py)
 
-    def __init__(self):
+    def __init__(self, task_mode="touch"):
         import omni.ui as ui  # AppLauncher 뒤에만 import할 수 있다
+
+        self.task_mode = task_mode
 
         self.window = ui.Window("K1 VLA Target", width=360, height=220)
         with self.window.frame:
@@ -72,7 +74,7 @@ class TargetHUD:
     def update(self, index, episodes, color, z, result):
         """eval_mujoco.evaluate의 on_episode: result가 None이면 시작, 아니면 종료."""
         if result is None:
-            self.title.text = f"EP {index + 1}/{episodes} | TARGET: {color.upper()}"
+            self.title.text = f"EP {index + 1}/{episodes} | {self.task_mode.upper()} {color.upper()}"
             self.box.style = {"background_color": self.COLORS[color]}
             self.height.text = f"z={z:.3f} m"
         else:
@@ -127,13 +129,13 @@ def main():
     app = AppLauncher(args).app
     passed = True
     try:
-        env = K1IsaacEnv(args.device)
+        env = K1IsaacEnv(args.device, task_mode=args.task)
         if args.gate:
-            passed = gate(env, args.out.resolve())
+            passed = gate(env, out_dir(args))
         else:
-            hud = TargetHUD() if args.play else None
-            evaluate(env, policy, args.episodes, args.seed, args.max_steps, args.out.resolve(), "Isaac Sim 5.1",
-                     on_episode=hud and hud.update)
+            hud = TargetHUD(args.task) if args.play else None
+            evaluate(env, policy, args.episodes, args.seed, args.max_steps, out_dir(args),
+                     f"Isaac Sim 5.1 {args.task}", on_episode=hud and hud.update, task_mode=args.task)
     except Exception:
         import traceback
 

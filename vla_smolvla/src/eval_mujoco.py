@@ -2,6 +2,7 @@
 
   평가: .venv/bin/python src/eval_mujoco.py --checkpoint <.../pretrained_model>
   서버: .venv/bin/python src/eval_mujoco.py --checkpoint <.../pretrained_model> --serve
+  녹색 구역 밀기 체크포인트 평가는 --task push를 붙인다.
 """
 
 import argparse
@@ -18,7 +19,7 @@ from pathlib import Path
 import numpy as np
 
 from gen_demos import HOLD_FRAMES, WS, schedule  # import 시 HF 캐시(작업 폴더)·오프라인 환경변수 설정
-from k1_vla_env import CAM_H, CAM_W, COLORS, FPS, STATE_NAMES, K1VLAEnv
+from k1_vla_env import CAM_H, CAM_W, COLORS, FPS, STATE_NAMES, K1VLAEnv, task_text
 
 os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")  # 영어 안내 끄기
 IMAGE_KEY = "observation.images.head"  # 수집 데이터의 카메라 키 (gen_demos.py)
@@ -153,15 +154,17 @@ def violation(env, color):
     return None
 
 
-def run_episode(env, policy, color, max_steps):
-    """리셋된 env에서 폐루프 1회. 성공 = 목표 블록 실제 접촉 뒤 HOLD_FRAMES 동안 위반 없음 (정책은 계속 구동)."""
+def run_episode(env, policy, color, max_steps, task_mode="touch"):
+    """리셋된 env에서 폐루프 1회 (정책은 계속 구동). 성공 = 위반 없이
+    touch: 목표 블록 실제 접촉 뒤 HOLD_FRAMES 경과 / push: 목표 블록이 녹색 구역에 HOLD_FRAMES 연속 유지.
+    """
     policy.reset()
     frames, hold, max_bow, reason = [], None, 0.0, None
     for _ in range(max_steps):
         image, state = env.render().copy(), env.state()
         frames.append(image)
         max_bow = max(max_bow, float(state[0]))
-        action = np.asarray(policy.act(image, state, f"Touch the {color} block"), float)
+        action = np.asarray(policy.act(image, state, task_text(task_mode, color)), float)
         if action.shape != (len(STATE_NAMES),) or not np.isfinite(action).all():
             reason = "비정상 행동(NaN/Inf)"
             break
@@ -169,15 +172,19 @@ def run_episode(env, policy, color, max_steps):
         reason = violation(env, color)
         if reason:
             break
-        if hold is not None:
+        inside = env.in_goal(color) if task_mode == "push" else color in touched
+        if task_mode == "push" and not inside:
+            hold = None  # 구역을 벗어나면 처음부터 다시 센다
+        elif hold is not None:
             hold += 1
             if hold == HOLD_FRAMES:
                 break
-        elif color in touched:
+        elif inside:
             hold = 0
     ok = reason is None and hold == HOLD_FRAMES
     if not ok and reason is None:
-        reason = "접촉 실패(시간 초과)" if hold is None else "접촉 후 유지 시간 부족"
+        reason = ("목표 구역 미도달(시간 초과)" if task_mode == "push"
+                  else "접촉 실패(시간 초과)" if hold is None else "접촉 후 유지 시간 부족")
     frames.append(env.render().copy())
     stats = {k: v for k, v in env.stats.items() if np.isscalar(v)}  # MuJoCo의 관절별 max_tau 배열은 제외
     return dict(ok=ok, reason=reason, max_bow=float(np.degrees(max_bow)), **stats), frames
@@ -222,7 +229,7 @@ def report(results, title):
     return "\n".join(lines)
 
 
-def evaluate(env, policy, episodes, seed, max_steps, out, title, on_episode=None):
+def evaluate(env, policy, episodes, seed, max_steps, out, title, on_episode=None, task_mode="touch"):
     """MuJoCo·Isaac 공용 평가 루프. 결과 표·JSON·대표 영상을 out에 저장한다."""
     out.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(seed)
@@ -230,7 +237,7 @@ def evaluate(env, policy, episodes, seed, max_steps, out, title, on_episode=None
     for index, (z, color, red_left) in enumerate(schedule(episodes, rng)):
         on_episode and on_episode(index, episodes, color, z, None)  # 시작 알림 (화면 표시용)
         env.reset(z, red_left, rng)
-        result, frames = run_episode(env, policy, color, max_steps)
+        result, frames = run_episode(env, policy, color, max_steps, task_mode)
         on_episode and on_episode(index, episodes, color, z, result)  # 종료 알림 (ok, reason 포함)
         side = "left" if (color == "red") == red_left else "right"
         results.append(dict(result, z=z, color=color, side=side))
@@ -254,7 +261,15 @@ def eval_args(parser, out):
     parser.add_argument("--episodes", type=int, default=20)
     parser.add_argument("--seed", type=int, default=1000, help="학습 데이터 시드(0)와 분리")
     parser.add_argument("--max-steps", type=int, default=300, help="30 fps에서 10초")
-    parser.add_argument("--out", type=Path, default=WS / "outputs" / out)
+    parser.add_argument("--task", choices=("touch", "push"), default="touch")
+    parser.add_argument("--out", type=Path, help=f"기본: outputs/{out} (push는 뒤에 _push)")
+    parser.set_defaults(out_name=out)
+
+
+def out_dir(args):
+    """결과 폴더. push 결과가 touch 결과를 덮어쓰지 않게 기본 이름을 나눈다."""
+    suffix = "_push" if args.task == "push" else ""
+    return (args.out or WS / "outputs" / (args.out_name + suffix)).resolve()
 
 
 def main():
@@ -277,7 +292,8 @@ def main():
             with contextlib.suppress(KeyboardInterrupt):
                 server.serve_forever()
         return
-    evaluate(K1VLAEnv(), policy, args.episodes, args.seed, args.max_steps, args.out.resolve(), "MuJoCo")
+    evaluate(K1VLAEnv(args.task), policy, args.episodes, args.seed, args.max_steps, out_dir(args),
+             f"MuJoCo {args.task}", task_mode=args.task)
 
 
 if __name__ == "__main__":

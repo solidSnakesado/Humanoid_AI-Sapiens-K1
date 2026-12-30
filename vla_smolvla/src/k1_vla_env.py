@@ -15,7 +15,9 @@ import mujoco
 import numpy as np
 import yaml
 
-ROOT = Path("/home/snake/k1_teleop_ws/ai_sapiens")  # 읽기 전용 공식 저장소
+WS = Path(__file__).resolve().parents[1]  # 작업 폴더 기준 상대 경로
+_pick = lambda env, *cands: Path(os.environ[env]) if env in os.environ else next((p for p in cands if p.exists()), cands[-1])
+ROOT = _pick("K1_AI_SAPIENS_DIR", WS / "assets/ai_sapiens", WS.parent / "k1_teleop_ws/ai_sapiens", Path.home() / "k1_teleop_ws/ai_sapiens")  # 읽기 전용 공식 저장소
 SCENE = ROOT / "ai_sapiens_description/mujoco/k1_rev3/scene.xml"  # 공식 k1.xml + 바닥 plane (갠트리 없음)
 CONFIG = ROOT / "ai_sapiens_sim2real/config/k1_config.yaml"
 URDF = ROOT / "ai_sapiens_description/urdf/k1_rev3/k1.urdf"
@@ -51,6 +53,21 @@ ARM_JOINTS = [f"{s}_{j}_joint" for s in SIDES
               for j in ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow", "wrist_roll")]
 STATE_NAMES = ["bow_rad", *ARM_JOINTS]
 COLORS = ("red", "blue")
+GOAL_X = (BLOCK_X[0] + BLOCK_X[1]) / 2  # 녹색 목표 구역 중심 x = 블록 배치 중앙 0.44 m (작업 지시 Track B-1)
+GOAL_Y = 0.0  # 몸 중심선 (작업 지시 Track B-1)
+GOAL_SIZE = 2 * BLOCK  # 목표 구역 한 변 0.12 m (사용자 승인 2026-12-30)
+PUSH_TEXT = {"red": "빨간 블록을 초록 구역으로 밀어", "blue": "파란 블록을 초록 구역으로 밀어"}  # 사용자 지정 2026-12-30
+HAND_LEVEL_COST = 0.1  # 밀기 IK의 손 수평·전방 자세 비중 (위치 1.0 대비, 54지점 밀기 격자로 선택)
+
+
+def task_text(task_mode, color):
+    """정책에 주는 언어 명령."""
+    return PUSH_TEXT[color] if task_mode == "push" else f"Touch the {color} block"
+
+
+def in_goal_xy(x, y):
+    """블록 중심이 녹색 구역 안인지 (구역 기하 그대로 판정)."""
+    return bool(abs(x - GOAL_X) <= GOAL_SIZE / 2 and abs(y - GOAL_Y) <= GOAL_SIZE / 2)
 
 
 def blackbody_rgb(kelvin):
@@ -77,7 +94,7 @@ def hsv_rgb(h, s, v):
     return v - v * s * np.clip(np.minimum(k, 4 - k), 0, 1)
 
 
-def build_model():
+def build_model(task_mode="touch"):
     spec = mujoco.MjSpec.from_file(str(SCENE))
     cam = spec.body("head_link").add_camera(name="head_cam", pos=CAM_POS, fovy=CAM_FOVY)
     # MuJoCo 카메라 축: 영상 오른쪽 +X = 월드 -Y, 위 +Y = 월드 +Z, 시선 -Z = 월드 +X (수평 0도)
@@ -90,6 +107,9 @@ def build_model():
     table = spec.worldbody.add_body(name="table", mocap=True, pos=[(TABLE_FRONT + TABLE_BACK) / 2, 0, TABLE_Z[0]])
     table.add_geom(name="table", type=mujoco.mjtGeom.mjGEOM_BOX, material="table_mat",
                    size=[(TABLE_BACK - TABLE_FRONT) / 2, TABLE_HALF_Y, BLOCK / 2], friction=[FRICTION, 0.005, 0.0001])
+    if task_mode == "push":  # 충돌 없는 시각 전용 녹색 패드: 탁자 윗면 위 (탁자 중심 x = GOAL_X), 탁자와 함께 이동
+        table.add_geom(name="green_zone", type=mujoco.mjtGeom.mjGEOM_BOX, size=[BLOCK, BLOCK, 0.0005],  # 두께 1 mm
+                       pos=[0, GOAL_Y, BLOCK / 2 + 0.0005], contype=0, conaffinity=0, rgba=[0.1, 0.8, 0.2, 1.0])
     for color, rgba in zip(COLORS, ([1, 0, 0, 1], [0, 0, 1, 1])):
         body = spec.worldbody.add_body(name=f"{color}_block", pos=[BLOCK_X[0], 0, TABLE_Z[1]])
         body.add_freejoint(name=f"{color}_free")
@@ -100,8 +120,11 @@ def build_model():
 
 
 class K1VLAEnv:
-    def __init__(self):
-        m = self.m = build_model()
+    def __init__(self, task_mode="touch"):
+        if task_mode not in ("touch", "push"):
+            raise ValueError(f"task_mode는 touch 또는 push입니다: {task_mode}")
+        self.task_mode = task_mode
+        m = self.m = build_model(task_mode)
         self.d, self.plan = mujoco.MjData(m), mujoco.MjData(m)  # plan: 목표 자세 계산용
         cfg = yaml.safe_load(CONFIG.read_text())
         self.names = cfg["robot_joint_order"]
@@ -267,12 +290,15 @@ class K1VLAEnv:
         self.renderer.update_scene(self.d, camera="head_cam")
         return self.renderer.render()
 
+    def in_goal(self, color):
+        return in_goal_xy(*self.d.body(f"{color}_block").xpos[:2])
+
     def block_pixel(self, color):
-        """head_cam 분할 영상에서 블록이 보이는 화소의 평균 (열, 행). 안 보이면 None."""
+        """head_cam 분할 영상에서 블록(color="green_zone"이면 목표 패드) 화소의 평균 (열, 행). 안 보이면 None."""
         self.renderer.enable_segmentation_rendering()
         seg = self.render()[:, :, 0]
         self.renderer.disable_segmentation_rendering()
-        rows, cols = np.nonzero(seg == self.m.geom(f"{color}_block").id)
+        rows, cols = np.nonzero(seg == self.m.geom(f"{color}_block" if color in COLORS else color).id)
         return (cols.mean(), rows.mean()) if len(cols) else None
 
     def step(self, action):
@@ -334,6 +360,8 @@ class K1VLAEnv:
                 return "탁자 충돌"
             if self.robot_geom[a] and self.robot_geom[b]:
                 return "자기 충돌"
+            if a in self.block_geoms and b in self.block_geoms:
+                return "블록끼리 충돌"
         com = d.subtree_com[self.pelvis][0] - np.mean([d.xpos[b][0] for b in self.feet])
         if not self.sole_x[0] <= com <= self.sole_x[1]:
             return "넘어짐(CoM 지지면 이탈)"
@@ -356,10 +384,11 @@ class K1VLAEnv:
             lo, hi = (mid, hi) if needed - mid > AIM_BELOW_AXIS else (lo, mid)
         return lo
 
-    def arm_path(self, side, bow, arms0, waypoints, frames):
+    def arm_path(self, side, bow, arms0, waypoints, frames, hand_level=False):
         """arms0(팔 10관절)에서 출발해 손바닥 중심이 waypoints를 잇는 직선을 따라가도록 한 팔 5관절을 연속으로 푼다 (mink IK).
 
-        직전 해에서 이어 풀어 해의 분기가 없다. 반환: 프레임별 팔 10관절 목표 목록.
+        hand_level이면 손 좌표계를 월드에 정렬(손끝 전방·수평)하도록 유도한다. 직전 해에서 이어 풀어 해의 분기가 없다.
+        반환: 프레임별 팔 10관절 목표 목록.
         """
         ready = self.ready[self.arm]
         self.target_pose(bow, arms0)
@@ -367,7 +396,8 @@ class K1VLAEnv:
         offset = 0 if side == "left" else 5
         mine = self.vadr[self.arm][offset:offset + 5]
         qmine = self.qadr[self.arm][offset:offset + 5]
-        hand = mink.FrameTask(f"{side}_hand_site", "site", position_cost=1.0, orientation_cost=0.0, lm_damping=1.0)
+        hand = mink.FrameTask(f"{side}_hand_site", "site", position_cost=1.0,
+                              orientation_cost=HAND_LEVEL_COST if hand_level else 0.0, lm_damping=1.0)
         posture = mink.PostureTask(self.ik_model, cost=1e-2)  # 비용·감쇠·dt는 k1_ik.py 값
         rest = config.q.copy()
         rest[self.qadr[self.arm]] = arms0  # 팔꿈치를 바깥·위로 유지해 탁자 앞끝을 피한다

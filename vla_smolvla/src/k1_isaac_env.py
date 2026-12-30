@@ -19,7 +19,7 @@ for _name in ("mujoco", "mink"):  # k1_vla_env의 상수·순수 함수만 쓰�
         sys.modules[_name] = types.ModuleType(_name)
 import k1_vla_env as V  # noqa: E402
 
-USD = Path.home() / "isaac/k1_stand_squat/k1.usd"  # 공식 USD, 읽기 전용 (k1_squat_cfg.py K1_USD_PATH)
+USD = V._pick("K1_USD_PATH", V.WS / "assets/k1.usd", V.WS.parent / "isaac/k1_stand_squat/k1.usd", Path.home() / "isaac/k1_stand_squat/k1.usd")  # 공식 USD, 읽기 전용 (k1_squat_cfg.py)
 MJCF = V.SCENE.with_name("k1.xml")  # 로터 관성(armature) 출처
 D436_HFOV = 89.4  # [deg] D436 RGB 실측 수평 화각 (k1_intel_realsense_d436.md)
 G = 9.81  # [m/s^2] MuJoCo·Isaac Lab 기본 중력
@@ -52,8 +52,7 @@ def sample_dr(rng):
     sun_dir = (-np.cos(el) * np.cos(az), -np.cos(el) * np.sin(az), -np.sin(el))
     table = V.hsv_rgb(rng.uniform(0, 360), rng.uniform(0, 0.35), rng.uniform(0.25, 0.90))
     specular = rng.uniform(0.08, 0.78)
-    return dict(rgb=rgb, power=power, sun_dir=sun_dir, table_rgb=table, specular=specular,
-                floor=rng.uniform(0.6, 1.2))
+    return dict(rgb=rgb, power=power, sun_dir=sun_dir, table_rgb=table, specular=specular, floor=rng.uniform(0.6, 1.2))
 
 
 def joint_map(config_names, usd_names):
@@ -63,8 +62,7 @@ def joint_map(config_names, usd_names):
     return np.array([list(usd_names).index(n) for n in config_names])
 
 
-def _vec(text):
-    return np.array(text.split(), float)
+_vec = lambda text: np.array(text.split(), float)
 
 
 def _rot(axis, angle):
@@ -122,7 +120,7 @@ class K1Kinematics:
                 pending.remove(j)
         self.collision_links = [*HANDS, *(n for n in meshes if n not in HANDS)]  # 손 2개가 앞
         self.vmax = np.array([float(limits[n].get("velocity")) for n in self.names])
-        qc060 = np.array([float(limits[n].get("effort")) < 50 for n in self.names])  # URDF effort 47.3=QC060
+        qc060 = [float(limits[n].get("effort")) < 50 for n in self.names]  # URDF effort 47.3=QC060
         self.tmax = np.where(qc060, V.TORQUE_QC060, V.TORQUE_QC080)
         self.lo, self.hi = (np.array([float(limits[n].get(k)) for n in self.names]) for k in ("lower", "upper"))
         index = {n: i for i, n in enumerate(self.names)}
@@ -132,12 +130,10 @@ class K1Kinematics:
                 self.lo[i], self.hi[i] = sorted((a, b) if part == "pitch" else (sign * a, sign * b))
             self.hi[index[f"{side}_elbow_joint"]] = V.ELBOW_MAX
         self.arm = np.array([index[n] for n in V.ARM_JOINTS])
-        self.ankle = [index[f"{s}_ankle_pitch_joint"] for s in V.SIDES]
-        self.hip = [index[f"{s}_hip_pitch_joint"] for s in V.SIDES]
+        self.ankle, self.hip = ([index[f"{s}_{j}_pitch_joint"] for s in V.SIDES] for j in ("ankle", "hip"))
         self.legs = {n for n in self.names if "hip" in n or "knee" in n or "ankle" in n}
         safety = yaml.safe_load(V.SAFETY.read_text())["/**"]["safety_controller"]["ros__parameters"]
-        self.yield_nm = np.minimum(np.array(safety["yield_limits_nm"]) * safety["safety_factor"],
-                                   safety["max_torque_nm"])
+        self.yield_nm = np.minimum(np.array(safety["yield_limits_nm"]) * safety["safety_factor"], safety["max_torque_nm"])
         self.first_bin, self.bin_width = safety["first_bin_deg"], safety["bin_width_deg"]
         mj = ET.parse(MJCF).getroot()
         armature = {d.get("class"): float(d.find("joint").get("armature")) for d in mj.iter("default")
@@ -237,9 +233,9 @@ class K1Kinematics:
 
 
 class K1IsaacEnv:
-    """K1VLAEnv와 같은 인터페이스: reset, step, render, state, reason, robot_touched, stats. AppLauncher 뒤에 생성."""
+    """K1VLAEnv와 같은 인터페이스: reset, step, render, state, in_goal, reason, robot_touched, stats. AppLauncher 뒤 생성."""
 
-    def __init__(self, device="cuda:0"):
+    def __init__(self, device="cuda:0", task_mode="touch"):
         import isaaclab.sim as sim_utils
         import torch
         from isaaclab.actuators import ImplicitActuatorCfg
@@ -250,18 +246,16 @@ class K1IsaacEnv:
         if not USD.is_file():
             raise FileNotFoundError(f"K1 USD가 없습니다: {USD}")
         kin = self.kin = K1Kinematics()
-        self.torch = torch
+        self.torch, self.task_mode = torch, task_mode
         self.sim = sim_utils.SimulationContext(sim_utils.SimulationCfg(
             dt=SIM_DT, device=device, physx=sim_utils.PhysxCfg(gpu_max_rigid_patch_count=GPU_PATCHES)))
 
-        material = lambda f, combine: sim_utils.RigidBodyMaterialCfg(
-            static_friction=f, dynamic_friction=f, friction_combine_mode=combine)
+        material = lambda f, mode: sim_utils.RigidBodyMaterialCfg(static_friction=f, dynamic_friction=f, friction_combine_mode=mode)
 
         def cuboid(size, rgb, mass=None, kinematic=False):
             return sim_utils.CuboidCfg(
                 size=size, activate_contact_sensors=True, collision_props=sim_utils.CollisionPropertiesCfg(),
-                rigid_props=sim_utils.RigidBodyPropertiesCfg(
-                    kinematic_enabled=kinematic, max_depenetration_velocity=MAX_DEPEN_VEL,
+                rigid_props=sim_utils.RigidBodyPropertiesCfg(kinematic_enabled=kinematic, max_depenetration_velocity=MAX_DEPEN_VEL,
                     solver_position_iteration_count=SOLVER_POS_ITERS, solver_velocity_iteration_count=SOLVER_VEL_ITERS),
                 mass_props=sim_utils.MassPropertiesCfg(mass=mass) if mass else None,
                 physics_material=material(V.FRICTION, "min"),  # MuJoCo 블록 priority=1(승인 마찰 0.5)의 근사
@@ -277,11 +271,10 @@ class K1IsaacEnv:
             prim_path="{ENV_REGEX_NS}/Robot",
             spawn=sim_utils.UsdFileCfg(
                 usd_path=str(USD), activate_contact_sensors=True,
-                rigid_props=sim_utils.RigidBodyPropertiesCfg(
-                    max_linear_velocity=MAX_LIN_VEL, max_angular_velocity=MAX_ANG_VEL,
-                    max_depenetration_velocity=MAX_DEPEN_VEL),
-                articulation_props=sim_utils.ArticulationRootPropertiesCfg(
-                    enabled_self_collisions=True, solver_position_iteration_count=SOLVER_POS_ITERS,
+                rigid_props=sim_utils.RigidBodyPropertiesCfg(max_linear_velocity=MAX_LIN_VEL,
+                    max_angular_velocity=MAX_ANG_VEL, max_depenetration_velocity=MAX_DEPEN_VEL),
+                articulation_props=sim_utils.ArticulationRootPropertiesCfg(enabled_self_collisions=True,
+                    solver_position_iteration_count=SOLVER_POS_ITERS,
                     solver_velocity_iteration_count=SOLVER_VEL_ITERS)),
             init_state=ArticulationCfg.InitialStateCfg(joint_pos=by_name(kin.ready)),
             actuators={"all": ImplicitActuatorCfg(
@@ -290,6 +283,9 @@ class K1IsaacEnv:
                 armature=by_name(kin.armature))})
         table_size = (V.TABLE_BACK - V.TABLE_FRONT, 2 * V.TABLE_HALF_Y, V.BLOCK)
         cfg.table = RigidObjectCfg(prim_path="{ENV_REGEX_NS}/Table", spawn=cuboid(table_size, FLOOR_RGB, kinematic=True))  # 색은 DR이 덮음
+        if task_mode == "push":  # 충돌·강체 속성이 없는 시각 전용 녹색 패드 (K1VLAEnv의 green_zone)
+            cfg.green_zone = AssetBaseCfg(prim_path="{ENV_REGEX_NS}/green_zone", spawn=sim_utils.CuboidCfg(
+                size=(V.GOAL_SIZE, V.GOAL_SIZE, 0.001), visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.1, 0.8, 0.2))))  # 두께 1 mm
         for color, rgb, y in zip(V.COLORS, ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0)), (1, -1)):
             setattr(cfg, f"{color}_block", RigidObjectCfg(
                 prim_path=f"{{ENV_REGEX_NS}}/{color}_block", spawn=cuboid((V.BLOCK,) * 3, rgb, mass=V.BLOCK_MASS),
@@ -298,8 +294,7 @@ class K1IsaacEnv:
         cfg.camera = TiledCameraCfg(
             prim_path="{ENV_REGEX_NS}/Robot/head_link/VisorCamera", data_types=["rgb"], width=V.CAM_W, height=V.CAM_H,
             spawn=sim_utils.PinholeCameraCfg.from_intrinsic_matrix(
-                [fx, 0.0, cx, 0.0, fy, cy, 0.0, 0.0, 1.0], width=V.CAM_W, height=V.CAM_H,
-                clipping_range=(0.01, 1e6)),  # k1_cam_cfg.py USD_CLIP_RANGE_M
+                [fx, 0.0, cx, 0.0, fy, cy, 0.0, 0.0, 1.0], width=V.CAM_W, height=V.CAM_H, clipping_range=(0.01, 1e6)),  # k1_cam_cfg.py USD_CLIP_RANGE_M
             offset=TiledCameraCfg.OffsetCfg(pos=V.CAM_POS, rot=(1.0, 0.0, 0.0, 0.0), convention="world"))
         links = [f"{{ENV_REGEX_NS}}/Robot/{n}" for n in kin.collision_links]
         for name, body in (("red_touch", "red_block"), ("blue_touch", "blue_block"), ("table_touch", "Table")):
@@ -312,8 +307,7 @@ class K1IsaacEnv:
         self.ids = joint_map(kin.names, self.robot.joint_names).tolist()
         bodies = self.robot.body_names
         self.torso, self.feet = bodies.index("torso_link"), [bodies.index(f) for f in FEET]
-        sensor_bodies = self.scene["body_forces"].body_names
-        self.link_rows = [sensor_bodies.index(n) for n in kin.collision_links]
+        self.link_rows = [self.scene["body_forces"].body_names.index(n) for n in kin.collision_links]
         self.masses = self.robot.root_physx_view.get_masses()[0].numpy().astype(float)
         print(f"[Isaac] 로봇 질량 USD {self.masses.sum():.2f} kg / URDF {kin.mass:.2f} kg", flush=True)
         self.origin = self.scene.env_origins[0].cpu().numpy()
@@ -342,6 +336,8 @@ class K1IsaacEnv:
         self.robot.set_joint_position_target(self._tensor(q), joint_ids=self.ids)
         self.robot.write_joint_effort_limit_to_sim(self._tensor(kin.torque_limits(q)), joint_ids=self.ids)
         self._place(self.scene["table"], [(V.TABLE_FRONT + V.TABLE_BACK) / 2, 0, z_table - V.BLOCK / 2], velocity=False)
+        if self.task_mode == "push":  # 패드를 탁자 윗면으로 이동 (XformPrimView는 Fabric에도 반영)
+            self.scene["green_zone"].set_world_poses(self._tensor(self.origin + [V.GOAL_X, V.GOAL_Y, z_table + 0.0005]))
         for color in V.COLORS:
             sign = 1 if (color == "red") == red_left else -1
             pos = [rng.uniform(*V.BLOCK_X), sign * rng.uniform(*V.BLOCK_Y), z_table + V.BLOCK / 2]
@@ -356,7 +352,6 @@ class K1IsaacEnv:
     def _apply_dr(self, dr):
         import isaaclab.sim as sim_utils
         from pxr import Gf, UsdGeom
-
         stage = sim_utils.get_current_stage()
 
         def put(path, name, value):
@@ -389,6 +384,9 @@ class K1IsaacEnv:
     def _com(self):
         com = self.masses @ self._np(self.robot.data.body_com_pos_w) / self.masses.sum()
         return com, self._np(self.robot.data.body_pos_w)[self.feet].mean(0)
+
+    def in_goal(self, color):
+        return V.in_goal_xy(*(self._np(self.scene[f"{color}_block"].data.root_pos_w) - self.origin)[:2])
 
     def step(self, action):
         """행동 11차원 1프레임(평균 30 Hz). 이번 프레임에 손이 닿은 블록 색 집합을 돌려준다."""
@@ -469,13 +467,16 @@ def self_check():
     for bow in np.radians([0, 25, 50]):
         assert abs(kin.target_pose(bow, arms)[0]) < 1e-6
     print(f"[점검] bow 0/25/50° 균형 자세 CoM_x=0 수렴, 질량 {kin.mass:.2f} kg")
+    scene = {"red_block": types.SimpleNamespace(data=types.SimpleNamespace(root_pos_w=None))}  # in_goal 식 점검 (env 원점 1,1)
+    for dx, dy, inside in ((V.BLOCK - 1e-9, -V.BLOCK + 1e-9, True), (0.0, V.BLOCK + 1e-6, False), (-V.BLOCK - 1e-6, 0.0, False)):
+        fake = types.SimpleNamespace(origin=np.ones(3), scene=scene, _np=lambda _: np.array([V.GOAL_X + dx + 1, dy + 1, 1]))
+        assert K1IsaacEnv.in_goal(fake, "red") is inside and V.in_goal_xy(V.GOAL_X + dx, dy) is inside
     dr = sample_dr(np.random.default_rng(1))
     assert np.isclose(np.linalg.norm(dr["sun_dir"]), 1) and np.isclose(dr["rgb"].max(), 1)
     if not hasattr(V.mujoco, "MjModel"):
         print("[점검] 통과 (mujoco 없음: MuJoCo 대조 생략)")
         return
     import mujoco
-
     mujoco.Renderer = lambda *a, **k: None  # EGL(GPU) 컨텍스트를 만들지 않는다
     env = V.K1VLAEnv()
     env._randomize(np.random.default_rng(1))
