@@ -1,0 +1,281 @@
+[
+ {
+  "ok": false,
+  "reason": "탁자 충돌",
+  "max_bow": 54.76074455734833,
+  "ankle_use": 0.026830680320101878,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.002326028972160908,
+  "table_hit": {
+   "body": "left_wrist_roll_rubber_hand",
+   "is_hand": true,
+   "force_n": 1.2831290030821578,
+   "pos": [
+    0.5091190161528621,
+    0.20009541041861797,
+    0.7278153630810884
+   ],
+   "dx_front": 0.16911901615286212,
+   "dz_top": -4.3911500893223376e-05,
+   "frame": 186
+  },
+  "z": 0.7278592745819816,
+  "color": "blue",
+  "side": "left"
+ },
+ {
+  "ok": false,
+  "reason": "다른 색 접촉",
+  "max_bow": 52.66380476516814,
+  "ankle_use": 0.026867626587304547,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.003072377280071594,
+  "z": 0.7199077093410403,
+  "color": "red",
+  "side": "left"
+ },
+ {
+  "ok": true,
+  "reason": null,
+  "max_bow": 53.856195284806866,
+  "ankle_use": 0.03543643543643823,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.00333309976769728,
+  "z": 0.7020690850100868,
+  "color": "red",
+  "side": "right"
+ },
+ {
+  "ok": true,
+  "reason": null,
+  "max_bow": 53.33299596419472,
+  "ankle_use": 0.03006815049971457,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.0029732355585977283,
+  "z": 0.7152700022940135,
+  "color": "blue",
+  "side": "left"
+ },
+ {
+  "ok": false,
+  "reason": "다른 색 접촉",
+  "max_bow": 57.28628896523059,
+  "ankle_use": 0.0343477253980918,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.0031690711329970655,
+  "z": 0.6735233773898518,
+  "color": "blue",
+  "side": "right"
+ },
+ {
+  "ok": true,
+  "reason": null,
+  "max_bow": 55.84295388039101,
+  "ankle_use": 0.03857235745156261,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.0036087035582059446,
+  "z": 0.6825740680509943,
+  "color": "red",
+  "side": "left"
+ },
+ {
+  "ok": false,
+  "reason": "다른 색 접촉",
+  "max_bow": 57.32245823198039,
+  "ankle_use": 0.03675660596722494,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.003226460594368062,
+  "z": 0.6935899595194673,
+  "color": "red",
+  "side": "right"
+ },
+ {
+  "ok": false,
+  "reason": "다른 색 접촉",
+  "max_bow": 53.33562217193059,
+  "ankle_use": 0.025580130132551903,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.002475250071093114,
+  "z": 0.7036137050039398,
+  "color": "red",
+  "side": "left"
+ },
+ {
+  "ok": true,
+  "reason": null,
+  "max_bow": 46.75834466159966,
+  "ankle_use": 0.026598993251117656,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.002646664332223405,
+  "z": 0.7704449426863113,
+  "color": "red",
+  "side": "right"
+ },
+ {
+  "ok": false,
+  "reason": "목표 구역 미도달(시간 초과)",
+  "max_bow": 56.89116252174535,
+  "ankle_use": 0.02688118761894271,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.002503737725775154,
+  "z": 0.6673581247564225,
+  "color": "red",
+  "side": "left"
+ },
+ {
+  "ok": false,
+  "reason": "목표 구역 미도달(시간 초과)",
+  "max_bow": 57.287685738915854,
+  "ankle_use": 0.025944528011387736,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.002543963497328052,
+  "z": 0.6606511733986152,
+  "color": "red",
+  "side": "right"
+ },
+ {
+  "ok": false,
+  "reason": "탁자 충돌",
+  "max_bow": 51.315631290939756,
+  "ankle_use": 0.023265559900333934,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.002404467734777359,
+  "table_hit": {
+   "body": "left_wrist_roll_rubber_hand",
+   "is_hand": false,
+   "force_n": 8.722241906474151,
+   "pos": [
+    0.3400071040411297,
+    0.21885465834275225,
+    0.7610324462666087
+   ],
+   "dx_front": 7.1040411296907635e-06,
+   "dz_top": -2.7686543887628368e-05,
+   "frame": 180
+  },
+  "z": 0.7610601328104963,
+  "color": "blue",
+  "side": "right"
+ },
+ {
+  "ok": true,
+  "reason": null,
+  "max_bow": 58.330881021419415,
+  "ankle_use": 0.032548004052063303,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.003216712531693521,
+  "z": 0.6500713068961249,
+  "color": "blue",
+  "side": "left"
+ },
+ {
+  "ok": true,
+  "reason": null,
+  "max_bow": 44.009029596129444,
+  "ankle_use": 0.029897831240495956,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.0035215621631191265,
+  "z": 0.7884056284119143,
+  "color": "red",
+  "side": "right"
+ },
+ {
+  "ok": true,
+  "reason": null,
+  "max_bow": 49.36032230138894,
+  "ankle_use": 0.024143878362489678,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.0023564634445602337,
+  "z": 0.7516901523914955,
+  "color": "blue",
+  "side": "left"
+ },
+ {
+  "ok": true,
+  "reason": null,
+  "max_bow": 45.090016315310685,
+  "ankle_use": 0.026023876988783987,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.0024785439962644196,
+  "z": 0.777521664753585,
+  "color": "blue",
+  "side": "right"
+ },
+ {
+  "ok": false,
+  "reason": "다른 색 접촉",
+  "max_bow": 51.839312139888385,
+  "ankle_use": 0.024883591576689467,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.002404825730279777,
+  "z": 0.7422331817696448,
+  "color": "red",
+  "side": "left"
+ },
+ {
+  "ok": false,
+  "reason": "다른 색 접촉",
+  "max_bow": 43.322100395828336,
+  "ankle_use": 0.029621793874972765,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.002801089587499559,
+  "z": 0.7929034933162773,
+  "color": "blue",
+  "side": "right"
+ },
+ {
+  "ok": false,
+  "reason": "다른 색 접촉",
+  "max_bow": 51.29708732734317,
+  "ankle_use": 0.026525061079452388,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.0023478098944498572,
+  "z": 0.7367575156538164,
+  "color": "blue",
+  "side": "right"
+ },
+ {
+  "ok": false,
+  "reason": "탁자 충돌",
+  "max_bow": 49.98409615752952,
+  "ankle_use": 0.024863942910718438,
+  "ankle_violation": 0,
+  "limit_violation": 0,
+  "max_com_dev": 0.002908104917153582,
+  "table_hit": {
+   "body": "left_wrist_roll_rubber_hand",
+   "is_hand": true,
+   "force_n": 3.8364011787326326,
+   "pos": [
+    0.4792367346717291,
+    0.20615439759952892,
+    0.7695219174372444
+   ],
+   "dx_front": 0.1392367346717291,
+   "dz_top": -3.226868502903546e-05,
+   "frame": 185
+  },
+  "z": 0.7695541861222734,
+  "color": "blue",
+  "side": "left"
+ }
+]

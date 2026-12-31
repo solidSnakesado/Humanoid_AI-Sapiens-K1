@@ -23,13 +23,14 @@ from k1_vla_env import CAM_H, CAM_W, COLORS, FPS, STATE_NAMES, K1VLAEnv, task_te
 
 os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")  # 영어 안내 끄기
 IMAGE_KEY = "observation.images.head"  # 수집 데이터의 카메라 키 (gen_demos.py)
+DEPTH_KEY = "observation.images.depth"  # gen_demos.py --depth
 CHECKPOINT_FILES = ("config.json", "model.safetensors", "policy_preprocessor.json", "policy_postprocessor.json")
-MAX_BODY = 2 * CAM_H * CAM_W * 3  # 요청 크기 상한 [byte]: base64 영상(원본의 4/3)과 JSON 여유
+MAX_BODY = 4 * CAM_H * CAM_W * 3  # 요청 크기 상한 [byte]: base64 영상 2장(RGB+깊이, 원본의 4/3)과 JSON 여유
 HEIGHT_BANDS = ((0.65, 0.70), (0.70, 0.75), (0.75, 0.80))  # [m] (작업 지시 4단계)
 
 
 class LeRobotPolicy:
-    """lerobot 0.4.4 체크포인트(pretrained_model) 로드. act(영상 HWC uint8, 상태 11, 문장) → 행동 11."""
+    """lerobot 0.4.4 체크포인트(pretrained_model) 로드. act(영상 HWC uint8, 상태 11, 문장[, 깊이]) → 행동 11."""
 
     def __init__(self, checkpoint, device="cuda", action_steps=None):
         path = Path(checkpoint).resolve()
@@ -59,6 +60,7 @@ class LeRobotPolicy:
         rename = next(s.rename_map for s in self.pre.steps if isinstance(s, RenameObservationsProcessorStep))
         if rename.get(IMAGE_KEY, IMAGE_KEY) not in config.image_features:
             sys.exit(f"전처리기 rename_map {rename}이 {IMAGE_KEY}를 모델 영상 키 {list(config.image_features)}로 바꾸지 않습니다")
+        self.use_depth = rename.get(DEPTH_KEY, DEPTH_KEY) in config.image_features  # 깊이로 학습한 체크포인트만
         if config.output_features["action"].shape[0] != len(STATE_NAMES):
             sys.exit(f"행동 차원이 {len(STATE_NAMES)}이 아닙니다: {config.output_features['action'].shape}")
         self.torch, self.device, self.prepare = torch, torch.device(device), prepare_observation_for_inference
@@ -69,28 +71,37 @@ class LeRobotPolicy:
         self.pre.reset()
         self.post.reset()
 
-    def act(self, image, state, task):
+    def act(self, image, state, task, depth=None):
         # lerobot control_utils.predict_action과 같은 순서
-        obs = self.prepare({IMAGE_KEY: np.array(image), "observation.state": np.array(state, np.float32)},
-                           self.device, task)
+        obs = {IMAGE_KEY: np.array(image), "observation.state": np.array(state, np.float32)}
+        if self.use_depth:
+            if depth is None:
+                raise ValueError("이 체크포인트는 깊이 영상이 필요합니다")
+            obs[DEPTH_KEY] = np.array(depth)
+        obs = self.prepare(obs, self.device, task)
         with self.torch.inference_mode():
             action = self.post(self.policy.select_action(self.pre(obs)))
         return action[0].cpu().numpy()
 
 
 def parse_act(data):
-    """/act 요청 JSON 검증 → (영상, 상태, 문장)."""
+    """/act 요청 JSON 검증 → (영상, 상태, 문장, 깊이 또는 None). shape는 두 영상에 공통이다."""
     if data["shape"] != [CAM_H, CAM_W, 3]:
         raise ValueError(f"shape는 [{CAM_H}, {CAM_W}, 3]이어야 합니다")
-    raw = base64.b64decode(data["image_b64"], validate=True)
-    if len(raw) != CAM_H * CAM_W * 3:
-        raise ValueError("영상 바이트 수가 shape와 다릅니다")
+
+    def image(key):
+        raw = base64.b64decode(data[key], validate=True)
+        if len(raw) != CAM_H * CAM_W * 3:
+            raise ValueError(f"{key} 바이트 수가 shape와 다릅니다")
+        return np.frombuffer(raw, np.uint8).reshape(CAM_H, CAM_W, 3)
+
+    rgb = image("image_b64")
     state = np.asarray(data["state"], np.float32)
     if state.shape != (len(STATE_NAMES),) or not np.isfinite(state).all():
         raise ValueError(f"state는 유한한 수 {len(STATE_NAMES)}개여야 합니다")
     if not isinstance(data["task"], str) or not data["task"]:
         raise ValueError("task 문장이 필요합니다")
-    return np.frombuffer(raw, np.uint8).reshape(CAM_H, CAM_W, 3), state, data["task"]
+    return rgb, state, data["task"], image("depth_b64") if "depth_b64" in data else None
 
 
 def make_server(policy, checkpoint, host="127.0.0.1", port=8765):
@@ -109,7 +120,8 @@ def make_server(policy, checkpoint, host="127.0.0.1", port=8765):
         def do_GET(self):
             if self.path != "/health":
                 return self.reply(404, {"ok": False, "error": "없는 경로"})
-            self.reply(200, {"ok": True, "checkpoint": str(checkpoint)})
+            self.reply(200, {"ok": True, "checkpoint": str(checkpoint),
+                             "use_depth": bool(getattr(policy, "use_depth", False))})
 
         def do_POST(self):
             try:
@@ -125,8 +137,11 @@ def make_server(policy, checkpoint, host="127.0.0.1", port=8765):
                 if self.path != "/act":
                     return self.reply(404, {"ok": False, "error": "없는 경로"})
                 request = parse_act(json.loads(body))
-                with lock:
-                    action = np.asarray(policy.act(*request), float)
+                use_depth = getattr(policy, "use_depth", False)
+                if use_depth and request[3] is None:
+                    raise ValueError("depth_b64가 필요합니다 (깊이 입력 체크포인트)")
+                with lock:  # RGB 전용 정책에는 깊이를 넘기지 않는다
+                    action = np.asarray(policy.act(*request[:4 if use_depth else 3]), float)
                 self.reply(200, {"action": action.tolist()})
             except (ValueError, KeyError, TypeError) as error:
                 print(f"[서버] 잘못된 요청: {error}", flush=True)
@@ -160,11 +175,13 @@ def run_episode(env, policy, color, max_steps, task_mode="touch"):
     """
     policy.reset()
     frames, hold, max_bow, reason = [], None, 0.0, None
+    use_depth = getattr(policy, "use_depth", False)
     for _ in range(max_steps):
         image, state = env.render().copy(), env.state()
         frames.append(image)
         max_bow = max(max_bow, float(state[0]))
-        action = np.asarray(policy.act(image, state, task_text(task_mode, color)), float)
+        depth = (env.render_depth(),) if use_depth else ()
+        action = np.asarray(policy.act(image, state, task_text(task_mode, color), *depth), float)
         if action.shape != (len(STATE_NAMES),) or not np.isfinite(action).all():
             reason = "비정상 행동(NaN/Inf)"
             break

@@ -27,7 +27,7 @@ SIM_DT = 0.005  # [s] K1 공식 200 Hz (k1_squat_cfg.py SIM_DT)
 SOLVER_POS_ITERS, SOLVER_VEL_ITERS = 8, 4  # (k1_squat_cfg.py, cyclo_lab K1_rev1.py)
 MAX_LIN_VEL, MAX_ANG_VEL, MAX_DEPEN_VEL = 100.0, 200.0, 1.0  # (k1_squat_cfg.py)
 GPU_PATCHES = 10 * 2**15  # (k1_squat_cfg.py GPU_MAX_RIGID_PATCH_COUNT)
-LIGHT_INTENSITY, SKY_INTENSITY = 3000.0, 1000.0  # (k1_squat_cfg.py, cyclo_lab tracking_env_cfg.py)
+LIGHT_INTENSITY, SKY_INTENSITY = 600.0, 200.0  # (3000,1000)의 1/5: RTX 기본 노출 대비 5.9배 과노출(포화 21.3%)을 MuJoCo(scene.xml 0.6/0.3) 단위 이득 1.0으로 정합
 SELF_CONTACT_N = 1.0  # [N] 비허용 접촉 임계 (k1_squat_cfg.py UNDESIRED_CONTACT_THRESH)
 ENV_SPACING = 2.5  # [m] (k1_squat_cfg.py ENV_SPACING)
 FLOOR_RGB = (0.15, 0.25, 0.35)  # 공식 scene.xml checker rgb1 (0.2,0.3,0.4)·rgb2 (0.1,0.2,0.3)의 평균
@@ -52,7 +52,7 @@ def sample_dr(rng):
     sun_dir = (-np.cos(el) * np.cos(az), -np.cos(el) * np.sin(az), -np.sin(el))
     table = V.hsv_rgb(rng.uniform(0, 360), rng.uniform(0, 0.35), rng.uniform(0.25, 0.90))
     specular = rng.uniform(0.08, 0.78)
-    return dict(rgb=rgb, power=power, sun_dir=sun_dir, table_rgb=table, specular=specular, floor=rng.uniform(0.6, 1.2))
+    return dict(rgb=rgb, power=power, sun_dir=sun_dir, table_rgb=table, specular=specular, floor=V.hsv_rgb(rng.uniform(0, 360), rng.uniform(0, 0.35), rng.uniform(0.6, 1.4)), grid=rng.uniform(1.0, 5.0))
 
 
 def joint_map(config_names, usd_names):
@@ -234,9 +234,9 @@ class K1Kinematics:
 
 
 class K1IsaacEnv:
-    """K1VLAEnv와 같은 인터페이스: reset, step, render, state, in_goal, reason, robot_touched, stats. AppLauncher 뒤 생성."""
+    """K1VLAEnv와 같은 인터페이스: reset, step, render, render_depth, state, in_goal, reason, robot_touched, stats. AppLauncher 뒤 생성."""
 
-    def __init__(self, device="cuda:0", task_mode="touch"):
+    def __init__(self, device="cuda:0", task_mode="touch", use_depth=False):
         import isaaclab.sim as sim_utils
         import torch
         from isaaclab.actuators import ImplicitActuatorCfg
@@ -247,12 +247,10 @@ class K1IsaacEnv:
         if not USD.is_file():
             raise FileNotFoundError(f"K1 USD가 없습니다: {USD}")
         kin = self.kin = K1Kinematics()
-        self.torch, self.task_mode = torch, task_mode
-        self.sim = sim_utils.SimulationContext(sim_utils.SimulationCfg(
-            dt=SIM_DT, device=device, physx=sim_utils.PhysxCfg(gpu_max_rigid_patch_count=GPU_PATCHES)))
+        self.torch, self.task_mode, self.use_depth = torch, task_mode, use_depth
+        self.sim = sim_utils.SimulationContext(sim_utils.SimulationCfg(dt=SIM_DT, device=device, physx=sim_utils.PhysxCfg(gpu_max_rigid_patch_count=GPU_PATCHES)))
 
         material = lambda f, mode: sim_utils.RigidBodyMaterialCfg(static_friction=f, dynamic_friction=f, friction_combine_mode=mode)
-
         def cuboid(size, rgb, mass=None, kinematic=False):
             return sim_utils.CuboidCfg(
                 size=size, activate_contact_sensors=True, collision_props=sim_utils.CollisionPropertiesCfg(),
@@ -282,18 +280,18 @@ class K1IsaacEnv:
                 joint_names_expr=[".*"], stiffness=by_name(kin.kp), damping=by_name(kin.kd),
                 effort_limit_sim=by_name(kin.tmax), velocity_limit_sim=by_name(kin.vmax),
                 armature=by_name(kin.armature))})
-        table_size = (V.TABLE_BACK - V.TABLE_FRONT, 2 * V.TABLE_HALF_Y, V.BLOCK)
-        cfg.table = RigidObjectCfg(prim_path="{ENV_REGEX_NS}/Table", spawn=cuboid(table_size, FLOOR_RGB, kinematic=True))  # 색은 DR이 덮음
+        cfg.table = RigidObjectCfg(prim_path="{ENV_REGEX_NS}/Table", spawn=cuboid(
+            (V.TABLE_BACK - V.TABLE_FRONT, 2 * V.TABLE_HALF_Y, V.BLOCK), FLOOR_RGB, kinematic=True))  # 색은 DR이 덮음
         if task_mode == "push":  # 충돌·강체 속성이 없는 시각 전용 녹색 패드 (K1VLAEnv의 green_zone)
             cfg.green_zone = AssetBaseCfg(prim_path="{ENV_REGEX_NS}/green_zone", spawn=sim_utils.CuboidCfg(
-                size=(V.GOAL_SIZE, V.GOAL_SIZE, 0.001), visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.1, 0.8, 0.2))))  # 두께 1 mm
+                size=(V.GOAL_SIZE, V.GOAL_SIZE, 0.001), visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.1, 0.8, 0.2), roughness=1.0)))  # 두께 1 mm
         for color, rgb, y in zip(V.COLORS, ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0)), (1, -1)):
             setattr(cfg, f"{color}_block", RigidObjectCfg(
                 prim_path=f"{{ENV_REGEX_NS}}/{color}_block", spawn=cuboid((V.BLOCK,) * 3, rgb, mass=V.BLOCK_MASS),
                 init_state=RigidObjectCfg.InitialStateCfg(pos=(V.BLOCK_X[0], y * V.BLOCK_Y[0], V.TABLE_Z[1]))))
         fx, fy, cx, cy = intrinsics()
         cfg.camera = TiledCameraCfg(
-            prim_path="{ENV_REGEX_NS}/Robot/head_link/VisorCamera", data_types=["rgb"], width=V.CAM_W, height=V.CAM_H,
+            prim_path="{ENV_REGEX_NS}/Robot/head_link/VisorCamera", data_types=["rgb", "distance_to_image_plane"][:1 + use_depth], width=V.CAM_W, height=V.CAM_H,
             spawn=sim_utils.PinholeCameraCfg.from_intrinsic_matrix(
                 [fx, 0.0, cx, 0.0, fy, cy, 0.0, 0.0, 1.0], width=V.CAM_W, height=V.CAM_H, clipping_range=(0.01, 1e6)),  # k1_cam_cfg.py USD_CLIP_RANGE_M
             offset=TiledCameraCfg.OffsetCfg(pos=V.CAM_POS, rot=(1.0, 0.0, 0.0, 0.0), convention="world"))
@@ -305,8 +303,7 @@ class K1IsaacEnv:
         self.scene = InteractiveScene(cfg)
         self.sim.reset()
         self.robot, self.camera = self.scene["robot"], self.scene["camera"]
-        self.ids = joint_map(kin.names, self.robot.joint_names).tolist()
-        bodies = self.robot.body_names
+        self.ids, bodies = joint_map(kin.names, self.robot.joint_names).tolist(), self.robot.body_names
         self.torso, self.feet = bodies.index("torso_link"), [bodies.index(f) for f in FEET]
         self.link_rows = [self.scene["body_forces"].body_names.index(n) for n in kin.collision_links]
         self.masses = self.robot.root_physx_view.get_masses()[0].numpy().astype(float)
@@ -326,8 +323,7 @@ class K1IsaacEnv:
 
     def reset(self, z_table, red_left, rng):
         """직립(bow=0) 시작. 블록 배치·DR 난수 순서는 K1VLAEnv.reset과 같다."""
-        kin = self.kin
-        self.frame, self.reason, self.robot_touched = 0, None, set()
+        kin, self.frame, self.reason, self.robot_touched, self._rendered = self.kin, 0, None, set(), None
         self.stats = dict(ankle_use=0.0, ankle_violation=0, limit_violation=0, max_com_dev=0.0)
         self.bow_cmd, self.arm_cmd, self.z_table = 0.0, kin.ready[kin.arm].copy(), z_table
         q, root = kin.stand(self.arm_cmd)
@@ -353,7 +349,6 @@ class K1IsaacEnv:
         import isaaclab.sim as sim_utils
         from pxr import Gf, UsdGeom
         stage = sim_utils.get_current_stage()
-
         def put(path, name, value):
             attr = stage.GetPrimAtPath(path).GetAttribute(name)
             if not attr.IsValid():
@@ -379,7 +374,12 @@ class K1IsaacEnv:
     def render(self):
         self.sim.render()
         self.camera.update(0.0, force_recompute=True)
+        self._rendered = self.frame
         return self.camera.data.output["rgb"][0, ..., :3].cpu().numpy().astype(np.uint8)
+
+    def render_depth(self):
+        if self._rendered != self.frame: self.render()  # 같은 프레임에 render()를 했으면 다시 렌더하지 않는다
+        return V.encode_depth(self.camera.data.output["distance_to_image_plane"][0].cpu().numpy().reshape(V.CAM_H, V.CAM_W))
 
     def _com(self):
         com = self.masses @ self._np(self.robot.data.body_com_pos_w) / self.masses.sum()
@@ -395,8 +395,7 @@ class K1IsaacEnv:
         command = kin.command(self.bow_cmd, self.arm_cmd)
         n = round((self.frame + 1) / (V.FPS * SIM_DT)) - round(self.frame / (V.FPS * SIM_DT))
         self.frame += 1
-        touched = set()
-        ankle_ids = [self.ids[i] for i in kin.ankle]
+        touched, ankle_ids = set(), [self.ids[i] for i in kin.ankle]
         for _ in range(n):
             q, qd = (self._np(x)[self.ids] for x in (self.robot.data.joint_pos, self.robot.data.joint_vel))
             com, ankle = self._com()
@@ -471,6 +470,8 @@ def self_check():
     for dx, dy, inside in ((V.BLOCK - 1e-9, -V.BLOCK + 1e-9, True), (0.0, V.BLOCK + 1e-6, False), (-V.BLOCK - 1e-6, 0.0, False)):
         fake = types.SimpleNamespace(origin=np.ones(3), scene=scene, _np=lambda _: np.array([V.GOAL_X + dx + 1, dy + 1, 1]))
         assert K1IsaacEnv.in_goal(fake, "red") is inside and V.in_goal_xy(V.GOAL_X + dx, dy) is inside
+    depth = V.encode_depth(np.array([[0.0, -1.0, V.DEPTH_MAX_M, 3.0], [np.nan, np.inf, 0.75, 0.3]]))
+    assert depth.dtype == np.uint8 and (depth == depth[..., :1]).all() and depth[..., 0].tolist() == [[0, 0, 0, 0], [0, 0, 128, 204]]
     dr = sample_dr(np.random.default_rng(1))
     assert np.isclose(np.linalg.norm(dr["sun_dir"]), 1) and np.isclose(dr["rgb"].max(), 1)
     if not hasattr(V.mujoco, "MjModel"):
@@ -481,7 +482,7 @@ def self_check():
     env = V.K1VLAEnv()
     env._randomize(np.random.default_rng(1))
     assert np.allclose(env.m.light_dir[0], dr["sun_dir"], atol=1e-6)
-    assert np.allclose(env.m.mat_rgba[env.m.material("table_mat").id][:3], dr["table_rgb"], atol=1e-6)
+    assert np.allclose(env.m.mat_rgba[env.m.material("table_mat").id][:3], dr["table_rgb"], atol=1e-6) and np.allclose(env.m.mat_rgba[env.m.material("groundplane").id][:3], dr["floor"], atol=1e-6) and np.allclose(env.m.mat_texrepeat[env.m.material("groundplane").id], [dr["grid"], dr["grid"]])
     assert np.allclose(env.vmax, kin.vmax) and np.allclose(env.tmax, kin.tmax)
     assert np.allclose(env.lo, kin.lo, atol=1e-4) and np.allclose(env.hi, kin.hi, atol=1e-4)
     rng, worst = np.random.default_rng(2), 0.0
@@ -490,8 +491,7 @@ def self_check():
         arms = rng.uniform(kin.lo[kin.arm], kin.hi[kin.arm])
         worst = max(worst, float(np.abs(env.command(bow, arms) - kin.command(bow, arms)).max()))
     sole = max(abs(a - b) for a, b in zip(env.sole_x, kin.sole_x))
-    print(f"[점검] MuJoCo 대조: 목표각 최대 차 {np.degrees(worst):.4f}°, 질량 차 {env.mass - kin.mass:+.4f} kg, "
-          f"발바닥 x 차 {sole * 1000:.2f} mm, DR·한계 일치")
+    print(f"[점검] MuJoCo 대조: 목표각 최대 차 {np.degrees(worst):.4f}°, 질량 차 {env.mass - kin.mass:+.4f} kg, " f"발바닥 x 차 {sole * 1000:.2f} mm, DR·한계 일치")
     assert worst < np.radians(0.5) and sole < 1e-3
     print("[점검] 통과")
 

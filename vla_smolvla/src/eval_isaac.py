@@ -3,6 +3,7 @@
   게이트(서버 불필요): ~/isaac/env_isaaclab/bin/python src/eval_isaac.py --gate
   평가             : ~/isaac/env_isaaclab/bin/python src/eval_isaac.py --server http://127.0.0.1:8765
   화면 표시는 --play를 붙인다 (기본은 headless). 녹색 구역 밀기는 --task push.
+깊이 입력 체크포인트는 서버 /health로 자동 인식한다. --gate --depth는 깊이 미리보기도 저장한다.
 """
 
 import argparse
@@ -28,7 +29,7 @@ class RemotePolicy:
     """추론 서버 클라이언트. eval_mujoco.LeRobotPolicy와 같은 reset/act."""
 
     def __init__(self, url):
-        self.url = url.rstrip("/")
+        self.url, self.use_depth = url.rstrip("/"), False
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # 로컬 요청은 프록시 미사용
 
     def call(self, path, payload=None):
@@ -41,15 +42,20 @@ class RemotePolicy:
             raise RuntimeError(f"서버 오류 {error.code} {path}: {error.read().decode(errors='replace')}") from error
 
     def health(self):
-        return self.call("/health")
+        info = self.call("/health")
+        self.use_depth = bool(info.get("use_depth", False))
+        return info
 
     def reset(self):
         self.call("/reset", {})
 
-    def act(self, image, state, task):
-        image = np.ascontiguousarray(image, np.uint8)
-        reply = self.call("/act", {"image_b64": base64.b64encode(image.tobytes()).decode(), "shape": list(image.shape),
-                                   "state": np.asarray(state, float).tolist(), "task": task})
+    def act(self, image, state, task, depth=None):
+        encode = lambda a: base64.b64encode(np.ascontiguousarray(a, np.uint8).tobytes()).decode()
+        payload = {"image_b64": encode(image), "shape": list(image.shape),
+                   "state": np.asarray(state, float).tolist(), "task": task}
+        if depth is not None:
+            payload["depth_b64"] = encode(depth)
+        reply = self.call("/act", payload)
         return np.asarray(reply["action"], float)
 
 
@@ -97,6 +103,13 @@ def gate(env, out):
                 reason = f"{reason} ({frame}번째 프레임)"
                 break
         Image.fromarray(env.render()).save(out / f"gate_z{z:.2f}_bow50.png")
+        if env.use_depth:
+            depth = env.render_depth()
+            Image.fromarray(depth).save(out / f"gate_z{z:.2f}_bow50_depth.png")
+            valid = depth[..., 0] > 0
+            print(f"[게이트] z={z:.2f} m 깊이 유효 화소 {valid.mean() * 100:.1f}%, 최대 밝기 {depth.max()}", flush=True)
+            if not valid.any():
+                reason = reason or "깊이 유효 화소 없음"
         passed &= reason is None
         print(f"[게이트] z={z:.2f} m {'통과' if reason is None else '실패: ' + reason} | 실측 bow="
               f"{np.degrees(env.state()[0]):.1f}° CoM_x 최대 편차={env.stats['max_com_dev'] * 100:.1f}cm "
@@ -113,6 +126,7 @@ def main():
     parser.add_argument("--gate", action="store_true", help="서버 없이 자립 게이트와 카메라 미리보기만")
     parser.add_argument("--server", default="http://127.0.0.1:8765")
     parser.add_argument("--play", action="store_true", help="GUI 뷰포트 표시")
+    parser.add_argument("--depth", action="store_true", help="깊이 카메라 켜기 (--gate 미리보기용)")
     eval_args(parser, "eval_isaac")
     AppLauncher.add_app_launcher_args(parser)
     args = parser.parse_args()
@@ -129,7 +143,8 @@ def main():
     app = AppLauncher(args).app
     passed = True
     try:
-        env = K1IsaacEnv(args.device, task_mode=args.task)
+        use_depth = args.depth or bool(policy and policy.use_depth)
+        env = K1IsaacEnv(args.device, task_mode=args.task, use_depth=use_depth)
         if args.gate:
             passed = gate(env, out_dir(args))
         else:

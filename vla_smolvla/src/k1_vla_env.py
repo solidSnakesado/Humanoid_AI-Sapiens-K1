@@ -27,6 +27,7 @@ FPS = 30  # D436 RGB 30 fps (vla_param_basis.md 1장)
 CAM_POS = (0.08316, 0.0, 0.13150)  # head_link 기준 바이저 전면 [m] (k1_cam_cfg.py VISOR_OFFSET_POS, K1 CAD 실측)
 CAM_FOVY = 58.3  # D436 RGB 실측 수직 화각 [deg] (k1_intel_realsense_d436.md)
 CAM_W, CAM_H = 640, 360  # D436 1280x720의 1/2
+DEPTH_MAX_M = 1.5  # [m] 사용자 승인 2026-12-30: 실물 D436 고신뢰 0.20~1.50 m, K1 조작 거리 0.30~1.15 m
 
 TORQUE_QC080 = 72.6  # [N·m] K1 공식 하드웨어 문서 (Humanoid AGENTS.md 3장)
 TORQUE_QC060 = 30.0  # [N·m] 위와 동일
@@ -63,6 +64,17 @@ HAND_LEVEL_COST = 0.1  # 밀기 IK의 손 수평·전방 자세 비중 (위치 1
 def task_text(task_mode, color):
     """정책에 주는 언어 명령."""
     return PUSH_TEXT[color] if task_mode == "push" else f"Touch the {color} block"
+
+
+def encode_depth(depth_m):
+    """2D 깊이 [m] → 3채널 uint8 (가까울수록 밝게). d<=0, d>=DEPTH_MAX_M, NaN/Inf는 0(검정).
+
+    3채널 그레이스케일이라 yuv420p 영상 저장에서 색 번짐이 없다.
+    """
+    d = np.asarray(depth_m, float)
+    valid = np.isfinite(d) & (d > 0) & (d < DEPTH_MAX_M)
+    v = np.rint((DEPTH_MAX_M - np.where(valid, d, DEPTH_MAX_M)) / DEPTH_MAX_M * 255).astype(np.uint8)
+    return np.repeat(v[..., None], 3, axis=2)
 
 
 def in_goal_xy(x, y):
@@ -267,7 +279,7 @@ class K1VLAEnv:
         mujoco.mj_forward(m, d)
 
     def _randomize(self, rng):
-        """조명 색온도·광도·방향, 탁자 색·반사, 바닥 밝기 (vla_param_basis.md 4장)."""
+        """조명 색온도·광도·방향, 탁자 색·반사, 바닥 색·격자 간격 (vla_param_basis.md 4장, 5.6)."""
         m = self.m
         rgb = blackbody_rgb(rng.uniform(2700, 6500))  # [K] CIE 실내 표준 광원 범위
         power = rng.uniform(0.6, 1.2)  # 광도 배율 (작업 지시 2단계)
@@ -280,7 +292,8 @@ class K1VLAEnv:
         m.mat_rgba[mat] = [*hsv_rgb(rng.uniform(0, 360), rng.uniform(0, 0.35), rng.uniform(0.25, 0.90)), 1]
         m.mat_specular[mat] = rng.uniform(0.08, 0.78)  # 공식 k1.xml 재질 specular 범위
         floor = m.material("groundplane").id
-        m.mat_rgba[floor] = self.floor_rgba * [*[rng.uniform(0.6, 1.2)] * 3, 1]
+        m.mat_rgba[floor] = self.floor_rgba * [*hsv_rgb(rng.uniform(0, 360), rng.uniform(0, 0.35), rng.uniform(0.6, 1.4)), 1]  # 저채도 바닥 색조·밝기 확장 (Isaac 배경 포괄)
+        m.mat_texrepeat[floor] = rng.uniform(1.0, 5.0)  # 격자 간격 1.0 m(Isaac theGrid) ~ 0.2 m(공식 scene.xml 5x5)
 
     def state(self):
         xmat = self.d.xmat[self.pelvis]
@@ -290,6 +303,15 @@ class K1VLAEnv:
     def render(self):
         self.renderer.update_scene(self.d, camera="head_cam")
         return self.renderer.render()
+
+    def render_depth(self):
+        """head_cam 깊이를 encode_depth 형식으로. RGB 렌더 상태는 항상 되돌린다."""
+        self.renderer.enable_depth_rendering()
+        try:
+            depth = self.render()
+        finally:
+            self.renderer.disable_depth_rendering()
+        return encode_depth(depth)
 
     def in_goal(self, color):
         return in_goal_xy(*self.d.body(f"{color}_block").xpos[:2])
