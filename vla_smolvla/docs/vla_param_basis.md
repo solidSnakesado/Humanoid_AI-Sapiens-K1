@@ -166,3 +166,30 @@ Isaac `green_zone`은 USD `xformOp:translate`를 직접 갱신하도록 고쳐 `
 | **Isaac Sim 5.1 (`as=15`)** | **`14/20 (70.0%)`** | `0건` | **`3건`** | `3건` | 좌 `7/10`, 우 `7/10`, `0.70~0.75 m` `7/7 (100%)` |
 
 바닥 DR이 난수를 3개 더 쓰고 `eval_mujoco.py`는 에피소드 간 난수기를 공유하므로, 같은 seed라도 두 번째 에피소드부터 블록 위치가 이전 평가와 다르다.
+
+## 6. Stage 2 저수준 전신 자립 숙임 RL 수치 근거 (`src/bow_rl.py`)
+
+| 수치 | 값 | 근거 |
+|---|---|---|
+| 물리 / 정책 주기 | `0.005 s` / `0.02 s` (4스텝) | `k1_squat_cfg.py` `SIM_DT`, 공식 `sim2real.yaml` `step_dt`, `04_bow_look.py` |
+| 히스토리 | 5프레임 `frame_major`, 첫 프레임 복제 | 공식 `sim2real.yaml` `history_length`, `ObservationHistoryBuffer::append` |
+| 행동 | 하체+허리 13, `scale 0.25`, `raw_clip ±5` | `k1_config.yaml` 관절 순서, 공식 `actions.joint_pos` |
+| 관측 배율 | 각속도 `0.2`, 관절 속도 `0.05` | 공식 `sim2real.yaml` |
+| 행동 기준점 (v2) | `K1Kinematics.command(bow_cmd, clip(arm_cmd))` 23관절 (하체는 RL 잔차 가산, 팔은 그대로) | 힙 힌지 `CoM_x=발목_x` + `τ/kp`. 입력은 명령과 `k1.urdf`뿐. `bow 50.8°`: `pelvis_x=-7.4 cm`, `cam_x=34.3 cm` (`push_v4` 학습 자세 `-7.6`, `33.8`) |
+| v1 기준점을 바꾼 이유 | `ready`, `hip_pitch -= bow_cmd` 사용 시 `pelvis_x=-3.5`, `cam_x=37.6 cm`, `cam_y +2.3 cm` | 오케스트레이터 진단: 결합 `4/20`, `0.65~0.75 m` `0/13` (블록이 화면 밖) |
+| 병렬 해석기 | 할선법 `0.0, 0.05 rad` 6회, 수렴(`1e-6`) 뒤 고정 | `K1Kinematics.target_pose`. 20자세 최대 차 `4.3e-7 rad` |
+| 에피소드 / 숙임 속도 | `10 s` / 하강 `0.9`, 상승 `0.5 rad/s` | `k1_values.yaml` `TRY_TIME`, `04_bow_look.py` |
+| 명령·외력 전환 / 팔 이동 | 평균 `2.0 s` / `1.0 s` 코사인 + URDF 속도 제한 | `04_bow_look.py` `HOLD`, `gen_demos.py` `MOVE_S` |
+| 팔 명령 범위 | 어깨 작업 범위, 팔꿈치 `[0, 1.45]`, 손목 URDF 한계 | `SHOULDER_RANGE`, `ELBOW_MAX` |
+| 접지 / 낙상 / 골반 높이 / 발 이탈 | `5 N` / `1 N` / `0.45 m` / `0.12 m` | `04_bow_look.py` |
+| 손 외력 | 3축 각 `±10 N` | 상자 `0.1~2.0 kg`, `eval_mujoco` 접촉력 `1~9 N` |
+| 골반 섭동 | `±0.3 m/s`, 평균 `10 s` 간격 | 작업 지시, Isaac Lab `velocity_env_cfg.py` `push_robot` 하한 |
+| 질량 / 마찰 | 링크별 `×[0.9, 1.1]` / `[0.4, 1.2]`(64구간) | 작업 지시. 바닥 `1.0` multiply 결합이라 발 마찰이 유효 마찰 |
+| Actor 노이즈 | 각속도 `0.2`, 중력 `0.05`, 관절각 `0.01`, 속도 `0.5` | Isaac Lab `velocity_env_cfg.py` |
+| Critic 관측 | `476` = `385` + 무노이즈 `77` + 선속도 3 + 높이 1 + 발 이탈 2 + 접지 2 + 손 외력 6 | 비대칭 학습(학습 전용) |
+| 보상 | `04_bow_look.py` 식 + `-2·relu(발목 사용률 - 0.8)²` | 모터 안전율 `80%` (`k1_values.yaml`) |
+| 자세·위치 보상 (v2) | 전 구간 `2·exp(-Σ|q-q_hinge|) - 20·‖shift_y,yaw‖`, 직립 게이트 `exp(-bow/0.1)`에 `exp(-|Δz|/0.03) - 20·|shift_x|` | `04_bow_look.py` 계수 `2.0, 1.0, -20.0`. 숙임 중 골반은 뒤·아래로 가야 하므로 x·z는 직립 때만 |
+| 측면 관절 감점 | `hip_roll, hip_yaw, ankle_roll, waist` | v1 `cam_y +2.3 cm` 원인인 발목 롤 포함 |
+| PPO | `[256,128,128]` ELU, `std 0.20`, `entropy 0.0`, `lr 3e-4` adaptive, 24스텝, 800회 | `K1Rev1FlatPPORunnerCfg` 기반. `entropy_coef=0.0`은 `04_bow_look.py` 127행 (v1 `0.004`에서 noise std `0.20→0.37` 팽창) |
+| 시험 양팔 밀기 자세 | 손 `y=±0.13 m`, `bow 42°`, `z=0.80` IK 1회 계산 | 밀기 시연 종점(`y=±0.03`)은 양손을 동시에 쓰면 손끼리 충돌해 벌림 |
+

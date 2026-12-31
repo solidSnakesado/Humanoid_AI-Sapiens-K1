@@ -144,7 +144,7 @@ def main():
     passed = True
     try:
         use_depth = args.depth or bool(policy and policy.use_depth)
-        env = K1IsaacEnv(args.device, task_mode=args.task, use_depth=use_depth)
+        env = K1IsaacEnv(args.device, task_mode=args.task, use_depth=use_depth, low_level=args.low_level)
         if args.gate:
             passed = gate(env, out_dir(args))
         else:

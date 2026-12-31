@@ -132,10 +132,13 @@ def build_model(task_mode="touch"):
 
 
 class K1VLAEnv:
-    def __init__(self, task_mode="touch"):
+    def __init__(self, task_mode="touch", low_level=None):
         if task_mode not in ("touch", "push"):
             raise ValueError(f"task_mode는 touch 또는 push입니다: {task_mode}")
-        self.task_mode = task_mode
+        self.task_mode, self.rl = task_mode, None
+        if low_level:  # 저수준 자립 숙임 RL 가중치(.npz): BALANCE_GAIN·정적 균형 명령을 대체
+            from bow_rl import BowRLController
+            self.rl = BowRLController(low_level)
         m = self.m = build_model(task_mode)
         self.d, self.plan = mujoco.MjData(m), mujoco.MjData(m)  # plan: 목표 자세 계산용
         cfg = yaml.safe_load(CONFIG.read_text())
@@ -259,6 +262,8 @@ class K1VLAEnv:
         """직립(bow=0) 시작. 블록 좌우·위치와 시각 도메인 랜덤화를 적용한다."""
         m, d = self.m, self.d
         self.frame = 0
+        if self.rl:
+            self.rl.reset()
         self.reason, self.robot_touched = None, set()  # 물리 스텝마다 누적하는 실패 이유·로봇이 건드린 블록
         self.table_hit = None  # 탁자 충돌 진단 기록 (판정에는 쓰지 않는다)
         self.stats = dict(ankle_use=0.0, ankle_violation=0, limit_violation=0, max_com_dev=0.0, max_tau=np.zeros(m.nu))
@@ -332,7 +337,7 @@ class K1VLAEnv:
         self.bow_cmd += np.clip(np.clip(action[0], 0, BOW_MAX) - self.bow_cmd, -bow_step, bow_step)
         arms = np.clip(action[1:], self.lo[self.arm], self.hi[self.arm])
         self.arm_cmd += np.clip(arms - self.arm_cmd, -step_max, step_max)
-        ctrl = self.command(self.bow_cmd, self.arm_cmd)
+        ctrl = None if self.rl else self.command(self.bow_cmd, self.arm_cmd)
 
         m, d, st = self.m, self.d, self.stats
         n = round((self.frame + 1) / (FPS * m.opt.timestep)) - round(self.frame / (FPS * m.opt.timestep))
@@ -342,8 +347,12 @@ class K1VLAEnv:
             com = d.subtree_com[self.pelvis]
             ankle_x = np.mean([d.xpos[b][0] for b in self.feet])
             height = com[2] - np.mean([d.xpos[b][2] for b in self.feet])
-            d.ctrl[:] = ctrl
-            d.ctrl[self.ankle] += BALANCE_GAIN * (com[0] - ankle_x) / height
+            if self.rl:  # 온보드 센서(IMU 각속도·중력, 엔코더)만 사용. com·ankle_x는 아래 통계 전용
+                d.ctrl[:] = self.rl.step_substep(m.opt.timestep, d.qvel[3:6], -d.xmat[self.pelvis].reshape(3, 3)[2],
+                                                 self.bow_cmd, self.arm_cmd, d.qpos[self.qadr], d.qvel[self.vadr])
+            else:
+                d.ctrl[:] = ctrl
+                d.ctrl[self.ankle] += BALANCE_GAIN * (com[0] - ankle_x) / height
             limit = self.tmax.copy()
             for i in self.ankle:  # 발목 pitch 각도별 항복 토크 (공식 torque_guard.cpp 구간 인덱스)
                 bin_ = (np.degrees(d.qpos[self.qadr[i]]) - self.first_bin) / self.bin_width

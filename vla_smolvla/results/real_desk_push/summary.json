@@ -1,0 +1,21 @@
+{
+  "date": "2026-12-31",
+  "robot": "ROBOTIS AI Sapiens K1 (k1_rev3, 23-DOF, free-standing, no gantry)",
+  "camera": "Onboard Intel RealSense D436 (0 deg horizontal fixed, RGB 1280x720 + Depth 848x480)",
+  "log_file": "bow_real_20261231_085434_7b71.jsonl",
+  "duration_s": 1053.3,
+  "logged_steps_50hz": 35002,
+  "control_ticks_100hz_approx": 70004,
+  "z_desk_m": 0.7103,
+  "bow_hold_deg_range": [49.3, 50.7],
+  "upright_return_deg": 0.26,
+  "rgb_depth_scans": 12,
+  "push_cycles_completed": 7,
+  "left_arm_pushes": 4,
+  "right_arm_pushes": 3,
+  "falls": 0,
+  "unplanned_emergency_latches": 0,
+  "max_side_gravity_ratio": 0.0543,
+  "max_side_tilt_deg": 3.11,
+  "max_loop_gap_ms": 88.34
+}

@@ -236,7 +236,7 @@ class K1Kinematics:
 class K1IsaacEnv:
     """K1VLAEnv와 같은 인터페이스: reset, step, render, render_depth, state, in_goal, reason, robot_touched, stats. AppLauncher 뒤 생성."""
 
-    def __init__(self, device="cuda:0", task_mode="touch", use_depth=False):
+    def __init__(self, device="cuda:0", task_mode="touch", use_depth=False, low_level=None):
         import isaaclab.sim as sim_utils
         import torch
         from isaaclab.actuators import ImplicitActuatorCfg
@@ -247,7 +247,10 @@ class K1IsaacEnv:
         if not USD.is_file():
             raise FileNotFoundError(f"K1 USD가 없습니다: {USD}")
         kin = self.kin = K1Kinematics()
-        self.torch, self.task_mode, self.use_depth = torch, task_mode, use_depth
+        self.torch, self.task_mode, self.use_depth, self.rl = torch, task_mode, use_depth, None
+        if low_level:  # 저수준 자립 숙임 RL 가중치(.npz): BALANCE_GAIN·정적 균형 명령을 대체
+            from bow_rl import BowRLController
+            self.rl = BowRLController(low_level, kin)
         self.sim = sim_utils.SimulationContext(sim_utils.SimulationCfg(dt=SIM_DT, device=device, physx=sim_utils.PhysxCfg(gpu_max_rigid_patch_count=GPU_PATCHES)))
 
         material = lambda f, mode: sim_utils.RigidBodyMaterialCfg(static_friction=f, dynamic_friction=f, friction_combine_mode=mode)
@@ -262,8 +265,7 @@ class K1IsaacEnv:
 
         by_name = lambda values: {n: float(v) for n, v in zip(kin.names, values)}
         cfg = InteractiveSceneCfg(num_envs=1, env_spacing=ENV_SPACING)
-        cfg.ground = AssetBaseCfg(prim_path="/World/ground", spawn=sim_utils.GroundPlaneCfg(
-            color=FLOOR_RGB, physics_material=material(1.0, "max")))  # 바닥 마찰 1.0 (cyclo_lab), MuJoCo max 결합
+        cfg.ground = AssetBaseCfg(prim_path="/World/ground", spawn=sim_utils.GroundPlaneCfg(color=FLOOR_RGB, physics_material=material(1.0, "max")))  # 바닥 마찰 1.0 (cyclo_lab), MuJoCo max 결합
         cfg.sun = AssetBaseCfg(prim_path="/World/sun", spawn=sim_utils.DistantLightCfg(intensity=LIGHT_INTENSITY))
         cfg.dome = AssetBaseCfg(prim_path="/World/dome", spawn=sim_utils.DomeLightCfg(intensity=SKY_INTENSITY))
         cfg.robot = ArticulationCfg(
@@ -280,8 +282,7 @@ class K1IsaacEnv:
                 joint_names_expr=[".*"], stiffness=by_name(kin.kp), damping=by_name(kin.kd),
                 effort_limit_sim=by_name(kin.tmax), velocity_limit_sim=by_name(kin.vmax),
                 armature=by_name(kin.armature))})
-        cfg.table = RigidObjectCfg(prim_path="{ENV_REGEX_NS}/Table", spawn=cuboid(
-            (V.TABLE_BACK - V.TABLE_FRONT, 2 * V.TABLE_HALF_Y, V.BLOCK), FLOOR_RGB, kinematic=True))  # 색은 DR이 덮음
+        cfg.table = RigidObjectCfg(prim_path="{ENV_REGEX_NS}/Table", spawn=cuboid((V.TABLE_BACK - V.TABLE_FRONT, 2 * V.TABLE_HALF_Y, V.BLOCK), FLOOR_RGB, kinematic=True))  # 색은 DR이 덮음
         if task_mode == "push":  # 충돌·강체 속성이 없는 시각 전용 녹색 패드 (K1VLAEnv의 green_zone)
             cfg.green_zone = AssetBaseCfg(prim_path="{ENV_REGEX_NS}/green_zone", spawn=sim_utils.CuboidCfg(
                 size=(V.GOAL_SIZE, V.GOAL_SIZE, 0.001), visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.1, 0.8, 0.2), roughness=1.0)))  # 두께 1 mm
@@ -312,10 +313,8 @@ class K1IsaacEnv:
 
     def _np(self, tensor):
         return tensor[0].detach().cpu().numpy().astype(float)
-
     def _tensor(self, values):
         return self.torch.tensor(np.asarray(values)[None], dtype=self.torch.float32, device=self.sim.device)
-
     def _place(self, asset, pos, quat=(1.0, 0.0, 0.0, 0.0), velocity=True):
         asset.write_root_pose_to_sim(self._tensor([*(np.asarray(pos) + self.origin), *quat]))
         if velocity:
@@ -327,6 +326,7 @@ class K1IsaacEnv:
         self.stats = dict(ankle_use=0.0, ankle_violation=0, limit_violation=0, max_com_dev=0.0)
         self.bow_cmd, self.arm_cmd, self.z_table = 0.0, kin.ready[kin.arm].copy(), z_table
         q, root = kin.stand(self.arm_cmd)
+        if self.rl: self.rl.reset()
         self.scene.reset()
         self._place(self.robot, root)
         self.robot.write_joint_state_to_sim(self._tensor(q), self._tensor(np.zeros(len(q))), joint_ids=self.ids)
@@ -376,15 +376,12 @@ class K1IsaacEnv:
         self.camera.update(0.0, force_recompute=True)
         self._rendered = self.frame
         return self.camera.data.output["rgb"][0, ..., :3].cpu().numpy().astype(np.uint8)
-
     def render_depth(self):
         if self._rendered != self.frame: self.render()  # 같은 프레임에 render()를 했으면 다시 렌더하지 않는다
         return V.encode_depth(self.camera.data.output["distance_to_image_plane"][0].cpu().numpy().reshape(V.CAM_H, V.CAM_W))
-
     def _com(self):
         com = self.masses @ self._np(self.robot.data.body_com_pos_w) / self.masses.sum()
         return com, self._np(self.robot.data.body_pos_w)[self.feet].mean(0)
-
     def in_goal(self, color):
         return V.in_goal_xy(*(self._np(self.scene[f"{color}_block"].data.root_pos_w) - self.origin)[:2])
 
@@ -392,15 +389,18 @@ class K1IsaacEnv:
         """행동 11차원 1프레임(평균 30 Hz). 이번 프레임에 손이 닿은 블록 색 집합을 돌려준다."""
         kin, st = self.kin, self.stats
         self.bow_cmd, self.arm_cmd = kin.rate_limit(self.bow_cmd, self.arm_cmd, np.asarray(action, float))
-        command = kin.command(self.bow_cmd, self.arm_cmd)
+        command = None if self.rl else kin.command(self.bow_cmd, self.arm_cmd)
         n = round((self.frame + 1) / (V.FPS * SIM_DT)) - round(self.frame / (V.FPS * SIM_DT))
         self.frame += 1
         touched, ankle_ids = set(), [self.ids[i] for i in kin.ankle]
         for _ in range(n):
             q, qd = (self._np(x)[self.ids] for x in (self.robot.data.joint_pos, self.robot.data.joint_vel))
             com, ankle = self._com()
-            target = command.copy()
-            target[kin.ankle] += V.BALANCE_GAIN * (com[0] - ankle[0]) / (com[2] - ankle[2])
+            if self.rl:  # 온보드 센서만 사용. com·ankle은 통계 전용
+                target = self.rl.step_substep(SIM_DT, self._np(self.robot.data.root_ang_vel_b), self._np(self.robot.data.projected_gravity_b), self.bow_cmd, self.arm_cmd, q, qd)
+            else:
+                target = command.copy()
+                target[kin.ankle] += V.BALANCE_GAIN * (com[0] - ankle[0]) / (com[2] - ankle[2])
             limit = kin.torque_limits(q)
             self.robot.write_joint_effort_limit_to_sim(self._tensor(limit[kin.ankle]), joint_ids=ankle_ids)
             demand = np.abs(kin.kp * (target - q) - kin.kd * qd)

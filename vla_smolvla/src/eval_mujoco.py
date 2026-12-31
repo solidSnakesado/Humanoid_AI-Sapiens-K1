@@ -289,6 +289,7 @@ def eval_args(parser, out):
     parser.add_argument("--max-steps", type=int, default=300, help="30 fps에서 10초")
     parser.add_argument("--task", choices=("touch", "push"), default="touch")
     parser.add_argument("--out", type=Path, help=f"기본: outputs/{out} (push는 뒤에 _push)")
+    parser.add_argument("--low-level", type=Path, default=None, help="저수준 자립 숙임 RL 가중치(.npz) 경로 (지정 시 BALANCE_GAIN 제거)")
     parser.set_defaults(out_name=out)
 
 
@@ -318,8 +319,8 @@ def main():
             with contextlib.suppress(KeyboardInterrupt):
                 server.serve_forever()
         return
-    evaluate(K1VLAEnv(args.task), policy, args.episodes, args.seed, args.max_steps, out_dir(args),
-             f"MuJoCo {args.task}", task_mode=args.task)
+    evaluate(K1VLAEnv(args.task, low_level=args.low_level), policy, args.episodes, args.seed, args.max_steps, out_dir(args),
+             f"MuJoCo {args.task}" + (" (RL 저수준)" if args.low_level else ""), task_mode=args.task)
 
 
 if __name__ == "__main__":
