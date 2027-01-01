@@ -160,7 +160,7 @@ real_k1_bow.py  (100 Hz 제어, 50 Hz RL)            desk_gaze.py --ros-worker  
 - 종료: stdin 닫기 → SIGTERM → `1.5 s` → SIGKILL. 부모가 강제 종료돼도 stdin EOF로 끝난다. 별도 세션이라 터미널 신호는 제어 프로세스만 받는다.
 - `--mock-worker`: ROS 없이 합성 깊이를 같은 프로토콜로 처리한다(`desk_gaze.py --self-check`가 띄운다).
 - `desk_gaze.py`의 top-level import는 표준 라이브러리 + NumPy뿐이다(`rclpy`, `Kin`은 워커 함수 안에서 import).
-- 번들: `real_k1_bow.py`, `desk_gaze.py`, `desk_push.py`, `policy_weights.npz`, `sim2real_bow.yaml`. 스캔 요청·회신은 7.1.
+- 번들: `real_k1_bow.py`, `desk_gaze.py`, `desk_push.py`, `k1_bow_supervisor.py`(9장), `policy_weights.npz`, `sim2real_bow.yaml`. 스캔 요청·회신은 7.1.
 
 ### 6.2 검출과 조준
 
@@ -226,7 +226,7 @@ python3 real_k1_bow.py --arm-interlock && K1_BOW_REAL_ARM=I_CONFIRM_SLING_AND_ES
 
 ### 7.2 밀기 동작
 
-`PUSH_LIFT`(관절 보간) → `PUSH_MOVE`(6개 직교 웨이포인트, 매 50 Hz 스텝에 실측 `q`·IMU 위에서 5관절 감쇠 최소제곱 8회) → `PUSH_RETURN`. 밀기 중에는 숙임 목표를 잠근다. 고무손 최하단이 상판 `+1.2 cm` 아래면 목표 z를 올려 다시 푼다.
+`PUSH_LIFT`(관절 보간) → `PUSH_MOVE`(6개 직교 웨이포인트, 매 50 Hz 스텝에 실측 `q`·IMU 위에서 5관절 감쇠 최소제곱 5회) → `PUSH_RETURN`. 밀기 중에는 숙임 목표를 잠근다. 고무손 최하단이 상판 `+1.2 cm` 아래면 목표 z를 올려 다시 푼다.
 
 작업 지시의 처음 값에서 바꾼 것(2026-12-31 조정자 승인)과 이유:
 
@@ -234,9 +234,26 @@ python3 real_k1_bow.py --arm-interlock && K1_BOW_REAL_ARM=I_CONFIRM_SLING_AND_ES
 |---|---|---|
 | `Z_PUSH_ABOVE` | `0.042 → 0.025 m` | 5자유도 팔은 손목 pitch가 없어 "손 수평 4° 상향 + 접촉점 +4.2 cm"를 동시에 만족하지 못한다. 접촉점이 2.9 cm 떠서 6 cm 큐브 윗면을 스쳤다 |
 | `W_ROT` pitch | `0.35 → 0.15` | 위와 같음 (roll 0.35, yaw 0.03 유지) |
-| 속도 상한 `0.45 rad/s` | 걸리면 관절 방향을 지키고 경로 시계를 늦춤 | 관절별로 자르면 손 경로가 틀어져 탁자 옆 모서리를 쳤다. 웨이포인트 시간 합 `6.3 s`는 실제 약 `15.5 s`가 되고, 밀기 전체는 `23~25 s` |
+| 속도 상한 `0.45 rad/s` (아래 L3 고속화로 대체) | 걸리면 관절 방향을 지키고 경로 시계를 늦춤 | 관절별로 자르면 손 경로가 틀어져 탁자 옆 모서리를 쳤다. 웨이포인트 시간 합 `6.3 s`는 실제 약 `15.5 s`가 되고, 밀기 전체는 `23~25 s` |
 
 작업 지시에 없어 구현에서 정한 것: 감쇠 `λ = 0.3`(`0.1` 이하는 해가 튀어 탁자 충돌), 자세 항 목표 `lift5`, 웨이포인트 선형 보간.
+
+#### L3 표준 고속화와 Jetson 경량화 (2026-12-31, 사용자 승인)
+
+실물 1회 밀기가 `51.2 s`였다(`PUSH_MOVE` 중 Jetson IK 지연 `+24 ms`, 전 구간 `0.45 rad/s`).
+
+| 구간 | 속도 상한 | 시간 [s] |
+|---|---|---|
+| `PUSH_LIFT` | `ARM_RATE_AIR = 1.50 rad/s` (`safety_levels.yaml` L3) | 관절 이동량 / 상한 |
+| `WP0` hover, `WP1` 접근 상공 | `1.50` | `0.46`, `0.34` |
+| `WP2` 하강, `WP3` 수평 밀기 | `ARM_RATE_PUSH = 0.65 rad/s` | `0.64`, `1.30` |
+| `WP4` 상승, `WP5` hover | `1.50` | `0.34`, `0.38` |
+| `PUSH_RETURN` `lift5`, `ready` | `1.50` | `0.53`, `1.05` |
+
+- 탁자 근접 구간을 `0.65`로 묶은 이유: 팔 PD 시정수 `kd/kp = 0.25 s`의 추종 지연 때문에 `0.85` 이상에서 탁자를 스쳤다(조정자 검증).
+- 중단 회수 경로(위로 `0.34 s` → `lift5` `0.53 s` → `ready` `1.05 s`)도 `1.50`.
+- IK 반복 `8 → 5`(직전 해에서 이어 풀기). FK는 양발 발목·어깨 부모의 조상 관절만 계산(전체 링크·CoM 합 생략), 회전은 3×3 원소식, 최소제곱은 정규방정식을 직접 구성. `ik_step_5dof` 시그니처는 그대로다.
+- RL↔IK 틱 교차: `PushSession.tick`은 `machine.ctrl.since < 0.02 s`인 틱(직후 `machine.step()`이 RL 추론을 하지 않는 틱)에만 IK를 부른다. 둘 다 50 Hz이며 같은 10 ms 틱에 겹치지 않는다.
 
 ### 7.3 바닥 좌표계 방위
 
@@ -244,10 +261,11 @@ python3 real_k1_bow.py --arm-interlock && K1_BOW_REAL_ARM=I_CONFIRM_SLING_AND_ES
 
 ### 7.4 점검 결과 (CPU, MuJoCo + v1 RL + 합성 RGB·깊이)
 
-- `desk_push.py --self-check`: 3D 복원 오차 `1.1 cm`(`rgb8`, 패딩 있는 `bgr8`, 깊이 구멍), 거부·완료 사유, IK 1스텝 `< 2 ms`.
+- `desk_push.py --self-check`: 3D 복원 오차 `1.1 cm`(`rgb8`, 패딩 있는 `bgr8`, 깊이 구멍), 거부·완료 사유, 경량 FK와 전체 FK 일치(`1e-12`), IK 5회 해와 전체 FK 8회 해의 차 `0.0052 rad`, IK 1스텝 `< 1.0 ms`.
 - `real_k1_bow.py --self-check` 점검 9: `0.66·0.71·0.78 m` × 빨강·파랑 × 왼팔·오른팔 `6/6`(낙상·탁자 충돌·자기 충돌·타색 접촉 0, 팔 `ready` 복귀), 들기 중·수평 밀기 중 `stand` 중단 2건.
-- 점검 밖 48배치(6조합 × 8시드): `47/48`. 값을 고를 때 쓴 시드 `24/24`, 쓰지 않은 시드 `23/24`(x `0.40 m` 큐브 미도달 1건). 탁자 충돌·낙상 0. 처음 값으로는 `24`배치 중 `15`.
-- IK 계산(개발 PC): 중앙값 `0.8 ms`, 최대 `2.8 ms`.
+- (고속화 전 값) 점검 밖 48배치(6조합 × 8시드): `47/48`. 값을 고를 때 쓴 시드 `24/24`, 쓰지 않은 시드 `23/24`(x `0.40 m` 큐브 미도달 1건). 탁자 충돌·낙상 0. 처음 값으로는 `24`배치 중 `15`.
+- L3 고속화 뒤 24배치(6조합 × 4시드, 2026-12-31): `24/24`, 낙상·탁자 충돌·타색 접촉 0, 밀기 소요 평균 `8.41 s`(`7.94~8.94 s`). RL 추론과 IK가 같은 틱에 든 경우 0(1회 밀기 확인).
+- IK 계산(개발 PC, 같은 입력 1스텝 중앙값): 고속화 전 `0.86 ms` → `0.34 ms`. Jetson 지연은 아직 재지 않았다.
 
 ### 7.5 알려진 한계
 
@@ -259,7 +277,112 @@ python3 real_k1_bow.py --arm-interlock && K1_BOW_REAL_ARM=I_CONFIRM_SLING_AND_ES
 
 ### 7.6 실물 K1 온보드 검증 결과 (2026-12-31, `outputs/real_desk_push`)
 
+아래는 L3 고속화 **전**(`0.45 rad/s`, IK 8회) 결과다. 고속화 값은 실물에서 아직 확인하지 않았다.
+
 - **실기 로그**: `bow_real_20261231_085434_7b71.jsonl` (`35,002`행 50 Hz 기록 / 100 Hz 제어 약 `70,000`틱, 연속 운용 `1,053.3 s = 17.6분`).
 - **자율 테이블 인식 및 숙임 유지**: 온보드 `0°` 수평 D436 깊이로 흰색 책상 상판 `z_desk = 0.7103 m` 자동 검출 → `49.3°~50.7°` 자립 숙임 약 `16.8분` 연속 유지 후 `0` 명령으로 `0.26°` 직립 복귀(`HOLD_STAND`), 조종기 `SC(CH7)=1000` 정상 Damping 종료 (낙상·비상 정지 `0`건).
 - **온보드 3D(`RGB+Depth`) 스캔 (12회)**: 빨간/파란 큐브 좌·우 교차 배치 12회 스캔 모두 중앙 초록 목표 구역(`green`), 빨간 큐브(`red`), 파란 큐브(`blue`) 중심 십자선 정확히 검출 (`push_scan_20261231_085552.png` ~ `090828.png`, 배경 오검출 `0`건).
 - **실시간 `SE(3)` IK 양팔 자립 밀기 (7회 완주)**: 왼팔 `4`회 + 오른팔 `3`회 = 총 `7`회 `PUSH_LIFT → PUSH_MOVE → PUSH_RETURN → HOLD_DESK` 전 주기 완주. 한 팔 밀기 중 최대 측면 기울기 `|side| = 0.0543` (`3.1°`, 한계 `18°`), Jetson 100 Hz 제어 루프 최대 간격 `88.34 ms` (`< 200 ms`).
+
+## 8. Stage 3-D: 제어 PC 100% 오프라인 한국어 음성 명령 (`k1_voice_cmd.py`)
+
+제어 PC 마이크의 한국어 명령을 로컬 캐시의 `openai/whisper-small`(CPU, API 키·인터넷 불필요)로 받아써 `/k1_bow/voice_cmd`(`std_msgs/String`, RELIABLE, depth 10)로 발행한다. K1의 `real_k1_bow.py`가 구독해 터미널 입력과 **같은 함수**(`apply_input`)로 실행한다. 추가 설치 패키지는 없다.
+
+### 8.1 실행
+
+```bash
+.venv/bin/python src/k1_voice_cmd.py --dry-run                    # 마이크·인식·파싱만
+.venv/bin/python src/k1_voice_cmd.py --robot-ip 192.168.10.80     # 실물 K1 (Zenoh 라우터 7447)
+.venv/bin/python src/k1_voice_cmd.py --local-ros                  # 이 PC의 ROS 2 도메인
+.venv/bin/python src/k1_voice_cmd.py --wav 명령.wav               # 16 kHz PCM WAV 1회 (발행하려면 --local-ros/--robot-ip 추가)
+CUDA_VISIBLE_DEVICES="" .venv/bin/python src/k1_voice_cmd.py --self-check
+```
+
+PC 마이크가 음소거면 시작 때 경고가 나온다: `wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 0`. Jetson 쪽은 새 번들(`outputs/real_k1_bow_exec.tar.gz`, 6파일)을 다시 풀어야 음성을 구독한다.
+
+흐름: `pw-record`(없으면 `arecord`) → 에너지 VAD(소음 0.6 s 측정, 임계 `max(중앙값×2.8, 0.015)`, 0.45 s 무음이면 끝, 0.25~3.2 s) → Whisper → 키워드 파서 → 쿨다운 → 자식 프로세스(`/usr/bin/python3` + ROS 2 Jazzy, stdin 한 줄 = 메시지 1개).
+
+### 8.2 명령어와 안전 규칙
+
+| 발화에 포함된 말 (위에서부터 우선) | 명령 |
+|---|---|
+| 일어나·이러나·직립·그만·멈춰·스톱·중지·정지 | `stand` (색이 같이 있어도) |
+| 파랑 계열과 빨강 계열이 함께 | 무시 (모호함) |
+| 파란·파랑·블루·퍼런 | `push blue` |
+| 빨간·빨강·레드·붉은 | `push red` |
+| 스캔·확인·검색·봐봐 | `scan` |
+
+- 같은 `push`·`scan`은 `3 s` 안에 다시 보내지 않는다. `stand`는 항상 보낸다.
+- 로봇은 수신 `1.5 s`가 지난 명령을 버리고, `HOLD_STAND`·`HOLD_DESK`에서만 실행한다. **`HANDOVER`·`DESK_SEARCH`·`BOW_DOWN`·`BOW_UP`(과 `HOLD_BOW`) 중에는 `stand`를 포함해 모두 버린다.** 말로는 이동 중 정지가 안 되므로 비상 정지는 조종기 `SC(CH7)=1000`·E-Stop이다.
+- 드라이런은 `[드라이런][음성 수신]` 로그만 남기고 명령을 발행하지 않는다.
+- 밀기 중에는 `stand`(`0`)만 받아 팔을 회수한 뒤 직립한다.
+
+`이러나`는 실음성 시험에서 `일어나`가 그렇게 받아쓰인 사례를 반영해 추가했다(파서 점검 20건).
+
+**자동 3D 스캔(9장과 함께 반영)**: 실기 `--auto-desk`는 `HOLD_DESK`에 수렴한 지 `1.0 s` 뒤 `scan` 입력 없이 팔을 움직이지 않는 3D 스캔을 1회 실행하고 `push_scan_*.png`를 저장한다. `auto`(재탐색) 뒤에도 다시 1회 실행한다. `--push red|blue`를 주면 지금처럼 바로 그 색을 민다. 스캔 중에 온 `push` 음성은 `이미 스캔·밀기 중`으로 거부되므로 스캔 출력을 본 뒤 말한다.
+
+### 8.3 점검 결과 (2027-01-01, CPU, 실물 접속 없음)
+
+- `k1_voice_cmd.py --self-check`: 파서 19건, 합성 VAD·쿨다운, Whisper 오프라인 로드·CPU 추론 `430~521 ms`, 격리 ROS 2(도메인 77) 4건 송수신, MuJoCo + v1 RL 음성 폐루프(HANDOVER 중 무시, `push blue` → 파란 큐브 초록 구역 안착, 밀기 중 `stand` → 팔 회수 후 직립, 드라이런 발행 0).
+- `real_k1_bow.py --self-check`: `.venv` 점검 1~9 통과, Isaac venv 통과(5·7·9 생략).
+
+### 8.4 알려진 한계
+
+- **실제 음성 인식률 미확인**: 개발 PC 마이크가 음소거 상태였고 한국어 음성 파일·TTS가 없어, 사람 목소리로는 한 번도 시험하지 않았다. 실기 전에 `--dry-run`으로 네 단어를 반복해 확인한다.
+- **비음성 소음 환각 보완 완료**: 초기 `prompt_ids` 적용 시 박수·충격음·신호음에서 `스캔`·`일어나` 되풀이 환각이 발생했으나, 디코더 `prompt_ids`를 제거하고 `temperature=0.0, no_speech_threshold=0.6, logprob_threshold=-1.0`을 적용해 비음성 8종(백색잡음·정현파·60Hz 험·박수·노크·처프) 오인식을 **`3/8 → 0/8`** 로 차단했다. 소음이 큰 환경에서는 필요 시 `--threshold`를 올린다.
+- **부정문·일상 대화 구분 없음**: 키워드 포함만 본다. "파란색 밀지 마"는 `push blue`다. 멈추려면 "멈춰"·"정지"를 말한다. 주변 대화에 색 이름이 나와도 명령이 된다.
+- **실물 미확인**: PC → K1 Zenoh 발행과 Jetson 컨테이너의 `std_msgs` 구독은 실물에서 확인하지 않았다.
+
+## 9. Stage 3-E: 조종기 트리거 온보드 감독 모듈 (`k1_bow_supervisor.py`)
+
+제어 PC 터미널 없이 조종기(RadioMaster Pocket)만으로 `sim2real` ↔ `real_k1_bow`를 주고받는다. Jetson `ai_sapiens` 컨테이너에서 상시 실행하며, `STANDBY`에서는 명령 발행자가 `0`이고 `Kin`·`Controller`·`RosIO`(+`/ai_sapiens/mode_status`)·카메라 프로세스를 예열해 둔다.
+
+### 9.1 실행 (컨테이너 안, `/tmp/k1_bow_exec`, ROS 환경 source 뒤)
+
+```bash
+python3 k1_bow_supervisor.py     # 드라이런(기본): s6-svc 호출 0, 명령 발행 0. 스위치·진입 조건만 확인
+K1_BOW_REAL_ARM=I_CONFIRM_SLING_AND_ESTOP_READY python3 k1_bow_supervisor.py --mode real --confirm-sling-estop
+```
+
+선택: `--trigger-ch 6 --trigger-us 1500 --trigger-tol 50`(예: `--trigger-ch 8 --trigger-us 2000`), `--allow-ready`, `--max-bow-deg`, `--weights`, `--log-dir`. `--trigger-ch`에 CH1·3·4·7은 거부한다. `radiomaster_pocket.yaml`에서 `CH8=2000`은 `sim2real`의 API 모드 조건이기도 하므로, CH8을 트리거로 쓰면 중지 전의 `sim2real`도 API 모드로 바뀐다.
+
+`--mode real`은 `sim2real`을 컨테이너 안에서 `s6-svc`로 직접 멈추므로 5.1의 수동 `s6-svc -d`와 `--arm-interlock`이 필요 없다(감독 모듈이 인계마다 무장한다).
+
+### 9.2 조작 순서
+
+| 조작 (CH7 = SC) | 동작 |
+|---|---|
+| `CH7=2000` Velocity 직립, 트리거 OFF → ON | 진입 검사 → `sim2real` 중지 → 인계 → 테이블 탐색·숙임 → 자동 3D 스캔 |
+| 음성 `파란색`·`빨간색` (8장) | `HOLD_DESK`에서 밀기 |
+| 트리거 ON → OFF, 또는 음성 `일어나` | 팔 회수 후 `0° HOLD_STAND` (RL 균형 유지) |
+| `HOLD_STAND`에서 트리거 OFF → ON | 테이블 재탐색 + 자동 3D 스캔 |
+| `CH7=1000` (Damping) | Damping 발행 → 발행자 해제 → `sim2real` 재기동(Damping에서 시작) → `STANDBY` |
+
+- 트리거는 `0.2 s` 디바운스. 시작할 때 이미 ON이면 한 번 OFF로 내려야 하고, 거부·종료 뒤에도 OFF → ON을 다시 해야 한다.
+- `HANDOVER` 첫 `0.2 s` 블렌드 중의 OFF는 블렌드가 끝난 뒤 처리한다. `HOLD_STAND`가 아닌 단계에서 다시 ON 한 것은 무시한다.
+
+### 9.3 진입 조건 (`s6-svc -d` 전에 모두 통과)
+
+`mode_status`가 `0.5 s` 이내이고 `active_mode=Velocity`(`--allow-ready`면 `ReadyPose`도) / `joint_states`·IMU·RC `0.1 s`, D436 깊이 `0.5 s` 이내 / RC 정상, `CH7=2000±50`(`--allow-ready`면 `1500±50`도, `1000`은 거부) / 스틱 `CH1·3·4 = 1500±80` / `|bow| ≤ 15°`, 측면 `≤ 0.20`, `|qd| ≤ 1.5 rad/s`, `|q − ready| ≤ 0.55 rad`.
+
+중지한 뒤에 실패하면 로봇에 제어기가 없으므로, 작업 지시에 더해 컨트롤러 `joints` 파라미터 조회 성공과 명령 발행자 `≤ 1`(sim2real뿐)도 미리 본다.
+
+`real_k1_bow.py --from-velocity`: 명령 발행자 0을 `10 ms` 간격 3회(`30 ms`, 최대 `0.5 s`)만 확인하고 관절 허용을 `0.55 rad`로 넓힌다. 플래그가 없으면 5장의 인터락과 같다.
+
+### 9.4 종료와 복구
+
+- `sim2real`은 **`CH7=1000`을 확인했을 때만** 자동으로 다시 켠다. 기울기·센서 두절 등 다른 이유로 래치되면 Damping을 계속 내보내다가 `CH7=1000`이 되면 복구한다.
+- 인계 거부(예: 발행자가 남음)면 `sim2real`은 중지된 채다. 로봇을 지지하고 `CH7=1000`으로 내린다.
+- 감독 모듈을 `sim2real` 중지 상태에서 끝내면(Ctrl+C, SSH 끊김) 복구 명령을 출력한다: `/command/s6-svc -u /run/service/ai_sapiens_sim2real`. 프로세스가 강제 종료(`SIGKILL`)되면 자동 복구도 Damping도 없다.
+
+### 9.5 실물 전 반드시 확인: 인계 공백
+
+`< 60 ms`는 **감독 모듈 쪽 시간**(발행자 확인 `30 ms` + 첫 발행)이다. 실제 공백은 `sim2real`이 마지막 명령을 낸 때부터이고, `s6-svc -wD`는 `ros2 launch` 종료와 `finish` 스크립트(`ros2_service_finish.sh`: 프로세스 그룹이 남아 있으면 `1 s` 간격으로 최대 `5 s` 대기)까지 끝나야 돌아온다.
+
+- MuJoCo(보행 자세에서 마지막 명령 유지): 공백 `330 ms`까지 낙상 0, `430 ms`부터 낙상.
+- 실물의 `s6-svc` 소요 시간은 재지 않았다. **첫 실기 인계는 슬링이 하중을 받을 수 있게 건 상태**에서 하고, 로그 `[감독] sim2real 중지 완료 (N ms)`를 확인한다. `N`이 `300 ms` 근처이거나 넘으면 슬링 없이 쓰지 말고 중지 방식(대기하지 않는 `s6-svc -d` + 발행자 0 확인)을 바꿔야 한다.
+
+### 9.6 점검 결과 (CPU, 실물 접속 없음)
+
+- `k1_bow_supervisor.py --self-check`: 진입 거부 8종, 드라이런(s6 0·발행 0), MuJoCo + v1 RL 전 주기(보행 직립 `|q − ready| 0.37 rad` → 인계 `30 ms` → 자동 스캔 → `push blue` 안착 → OFF 직립 → 재ON → `CH7=1000` 복구, 낙상 0), `CH8=2000` 대체 스위치로 2회 연속 인계.
+- 격리 ROS 2(도메인 77, localhost) 모의 노드 + 가짜 `s6-svc`로 실제 `main()`·`RosIO`·카메라 프로세스: 드라이런, 실기 2회 인계(발행자 제거 → 첫 명령 수신 `44`·`34 ms`), 발행자 `0` 해제와 재생성. 실제 `s6-svc`·Zenoh·Jetson·실물 K1은 확인하지 않았다.

@@ -21,8 +21,10 @@ Z_PUSH_ABOVE = 0.025  # [m] 접촉점 목표 높이: 5자유도 팔에 손목 pi
 MIN_TABLE_CLEAR_M = 0.012  # [m] 매 스텝 FK 안전 하한: 고무손 최하단이 이보다 낮으면 목표 z를 올려 다시 푼다 (작업 지시 2.2)
 W_ROT = np.array([0.35, 0.15, 0.03])  # roll 수평(√HAND_LEVEL_COST), pitch 완화(0.35면 접촉점이 2.9 cm 떠서 큐브를 스침), yaw 자유도 (조정자 승인 2026-12-31)
 W_POST = 0.02  # 자세 항 비중 (작업 지시 2.2)
-ARM_RATE_MAX = 0.45  # [rad/s] safety_levels.yaml L2 v_max 0.50 이내 팔 관절 속도 상한
-IK_ITERS, IK_DAMPING = 8, 0.3  # 반복 8회(작업 지시 2.2). 감쇠 λ는 작업 지시에 없음: 24배치 MuJoCo 비교에서 0.1 이하는 해가 튀어 탁자 충돌, 0.3에서 0건
+ARM_RATE_AIR = 1.50  # [rad/s] safety_levels.yaml L3 v_max = 1.50 rad/s, 공중 구간(들기·접근·상승·복귀) 속도 상한, 조정자 24/24 MuJoCo 검증 및 사용자 승인 2026-12-31
+ARM_RATE_PUSH = 0.65  # [rad/s] 탁자 근접 구간(WP2 하강·WP3 수평 밀기) 속도 상한: 팔 PD 시정수 kd/kp=10/40=0.25 s로 0.85 이상에서 탁자 스침, 0.65에서 24/24 무충돌, 조정자 검증 2026-12-31
+IK_ITERS = 5  # warm-start 5회: 8회 대비 Jetson ARM CPU 부하 절감, 24/24 MuJoCo 검증 2026-12-31
+IK_DAMPING = 0.3  # 감쇠 λ는 작업 지시에 없음: 24배치 MuJoCo 비교에서 0.1 이하는 해가 튀어 탁자 충돌, 0.3에서 0건
 PUSH_DT, SETTLE_S = 0.02, 1.0  # [s] 50 Hz 밀기 주기, HOLD_DESK 수렴 뒤 자동 스캔 대기 (작업 지시 2.2·3)
 
 
@@ -129,8 +131,10 @@ def describe(scan):  # 사람이 읽는 스캔 결과
     return "\n".join(lines + [f"[스캔] 진단 영상 {scan['png'] or '저장 안 됨'}" + (f" ({scan['error']})" if scan.get("error") else "")])
 
 
-def rodrigues(axis, angle):
-    x, y, z = axis; k = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]]); return np.eye(3) + math.sin(angle) * k + (1 - math.cos(angle)) * k @ k
+def rodrigues(axis, angle):  # I + sin·K + (1-cos)·K²의 3×3 원소식 (axis는 URDF 단위 벡터)
+    (x, y, z), c, s = axis, math.cos(angle), math.sin(angle); v = 1 - c
+    return np.array([[c + x * x * v, x * y * v - z * s, x * z * v + y * s], [y * x * v + z * s, c + y * y * v, y * z * v - x * s],
+                     [z * x * v - y * s, z * y * v + x * s, c + z * z * v]])
 
 
 def arm_chain(kin, side):  # (어깨 pitch 부모 링크, 고무손까지의 관절 목록)
@@ -148,18 +152,39 @@ def hand_pose(base, chain, angles):  # 고무손 자세 (r, p)와 가동 관절 
     return r, p, np.array(axes), np.array(anchors)
 
 
+def lite_kin(kin):  # kin별 캐시: 발목·어깨 부모의 조상 관절만 도는 FK(전체 링크·CoM 합 생략)와 양팔 사슬. D.ground_frames에 kin 대신 넘긴다
+    if (lite := getattr(kin, "_push_lite", None)) is None:
+        by_child, chains, need = {j[2]: j for j in kin.joints}, {s: arm_chain(kin, s) for s in ("left", "right")}, set()
+        for link in [f"{s}_ankle_roll_link" for s in chains] + [root for root, _ in chains.values()]:
+            while link in by_child: need.add(link); link = by_child[link][1]
+        joints = [(j, None if j[5] is None else kin.names.index(j[0])) for j in kin.joints if j[2] in need]  # kin.joints는 부모가 먼저
+
+        def fk(q, base):
+            frames = {kin.root: (base, np.zeros(3))}
+            for (_, parent, child, xyz, rpy, axis), i in joints:
+                r, p = frames[parent]; r_child = r @ rpy
+                frames[child] = (r_child if axis is None else r_child @ rodrigues(axis, q[i]), p + r @ xyz)
+            return (frames,)
+
+        lite = kin._push_lite = NS(fk=fk, chains=chains)
+    return lite
+
+
 def ik_step_5dof(kin, q, grav, side, target, r_des, seed, posture, z_floor):
     """실측 (q, grav)의 몸통 위에서 한 팔 5관절을 감쇠 최소제곱으로 푼다. target·z_floor는 바닥 좌표."""
-    frames, origin = D.ground_frames(kin, q, grav)
-    root, chain = arm_chain(kin, side); s = 1.0 if side == "left" else -1.0; idx = kin.arm[:5] if s > 0 else kin.arm[5:]
+    lite = lite_kin(kin); frames, origin = D.ground_frames(lite, q, grav)
+    root, chain = lite.chains[side]; s = 1.0 if side == "left" else -1.0; idx = kin.arm[:5] if s > 0 else kin.arm[5:]
     local, tgt, floor, lo, hi = CONTACT_LOCAL(s), np.asarray(target, float) + origin, z_floor + origin[2], kin.lo[idx], kin.hi[idx]
+    jac, err, diag, wp2 = np.empty((6, 5)), np.empty(6), np.diag_indices(5), W_POST ** 2  # 자세 항은 정규방정식 대각에 직접 더한다
     for _ in range(3):  # 손 최저점이 하한 아래면 목표 z를 올려 다시 푼다
         a = np.array(seed, float)
         for _ in range(IK_ITERS):
             r, p, axes, anchors = hand_pose(frames[root], chain, a); point = p + r @ local
-            jac = np.vstack([np.cross(axes, point - anchors).T, W_ROT[:, None] * axes.T, W_POST * np.eye(5)])
-            err = np.concatenate([tgt - point, W_ROT * 0.5 * np.cross(r.T, r_des.T).sum(0), W_POST * (posture - a)])
-            a = np.clip(a + np.linalg.solve(jac.T @ jac + IK_DAMPING ** 2 * np.eye(5), jac.T @ err), lo, hi)
+            (ax, ay, az), (dx, dy, dz), m = axes.T, (point - anchors).T, r_des @ r.T
+            jac[0], jac[1], jac[2], jac[3:] = ay * dz - az * dy, az * dx - ax * dz, ax * dy - ay * dx, W_ROT[:, None] * axes.T  # 위치 행 = 축 × 지렛대
+            err[:3], err[3:] = tgt - point, 0.5 * W_ROT * (m[2, 1] - m[1, 2], m[0, 2] - m[2, 0], m[1, 0] - m[0, 1])
+            h = jac.T @ jac; h[diag] += IK_DAMPING ** 2 + wp2
+            a = np.clip(a + np.linalg.solve(h, jac.T @ err + wp2 * (posture - a)), lo, hi)
         r, p = hand_pose(frames[root], chain, a)[:2]
         low = min((p + r @ [x, 0, HAND_BOTTOM_Z])[2] for x in HAND_PROBE_X)
         if low >= floor - 1e-4: break
@@ -178,34 +203,35 @@ class PushController:  # PUSH_LIFT → PUSH_MOVE → PUSH_RETURN. step()을 50 H
         u, z = (g - c) / max(np.linalg.norm(g - c), 1e-4), z_desk + Z_PUSH_ABOVE
         pre = np.array([*(c - u * 0.085), z]); end = np.array([g[0] + 0.018 + u[0] * 0.028, g[1] + u[1] * 0.028, z])
         hover = np.array([max(0.30, min(c[0], g[0]) - 0.10), pre[1] + s * 0.04, z_desk + 0.22])
-        path = ((hover, 1.1), (pre + [0, 0, 0.12], 0.8), (pre, 0.8), (end, 1.9), (end + [0, s * 0.07, 0.14], 0.8), (hover, 0.9))
-        self.queue = [("PUSH_LIFT", "joint", lift, 0.0), *(("PUSH_MOVE", "cart", p, t) for p, t in path),
-                      ("PUSH_RETURN", "joint", lift, 1.5), ("PUSH_RETURN", "joint", self.ready5, 3.0)]
+        air, near = ARM_RATE_AIR, ARM_RATE_PUSH  # (목표, 시간 [s], 관절 속도 상한). 시간은 L3 표준 고속화 작업 지시 2.1 (24/24 MuJoCo 검증 2026-12-31)
+        path = ((hover, 0.46, air), (pre + [0, 0, 0.12], 0.34, air), (pre, 0.64, near), (end, 1.30, near), (end + [0, s * 0.07, 0.14], 0.34, air), (hover, 0.38, air))
+        self.queue = [("PUSH_LIFT", "joint", lift, 0.0, air), *(("PUSH_MOVE", "cart", *point) for point in path),
+                      ("PUSH_RETURN", "joint", lift, 0.53, air), ("PUSH_RETURN", "joint", self.ready5, 1.05, air)]
 
     stage = property(lambda self: self.queue[0][0] if self.queue else None)
 
     def contact(self, q, grav):  # 현재 팔 명령의 접촉점 (바닥 좌표)
-        frames, origin = D.ground_frames(self.kin, q, grav); root, chain = arm_chain(self.kin, self.side)
+        lite = lite_kin(self.kin); frames, origin = D.ground_frames(lite, q, grav); root, chain = lite.chains[self.side]
         r, p = hand_pose(frames[root], chain, self.arm[self.part])[:2]; return p + r @ CONTACT_LOCAL(self.s) - origin
 
     def abort(self, q, grav):  # 직립 요청: 위로 든 뒤 lift → ready. 들기 중이면 왔던 관절 경로로 되돌아간다
-        stage, home = self.stage, ("PUSH_RETURN", "joint", self.ready5, 3.0)
+        stage, home = self.stage, ("PUSH_RETURN", "joint", self.ready5, 1.05, ARM_RATE_AIR)
         if stage == "PUSH_LIFT": self.queue, self.t = [home], 0.0
         elif stage == "PUSH_MOVE":
             up = self.contact(q, grav) + [0, self.s * 0.04, 0.14]
-            self.queue, self.t, self.target = [("PUSH_RETURN", "cart", up, 0.8), ("PUSH_RETURN", "joint", self.lift, 1.5), home], 0.0, None
+            self.queue, self.t, self.target = [("PUSH_RETURN", "cart", up, 0.34, ARM_RATE_AIR), ("PUSH_RETURN", "joint", self.lift, 0.53, ARM_RATE_AIR), home], 0.0, None
 
     def step(self, q, grav):
         if not self.queue: return self.arm
-        _, kind, goal, duration = self.queue[0]; now = self.arm[self.part].copy()
+        _, kind, goal, duration, vmax = self.queue[0]; now = self.arm[self.part].copy()
         if self.t == 0.0: self.start = now if kind == "joint" else self.contact(q, grav) if self.target is None else self.target
-        if kind == "joint": duration = max(duration, float(np.abs(goal - self.start).max()) / ARM_RATE_MAX, PUSH_DT)
+        if kind == "joint": duration = max(duration, float(np.abs(goal - self.start).max()) / vmax, PUSH_DT)
         frac, dt = min(1.0, (self.t + PUSH_DT) / duration), PUSH_DT
         if kind == "joint": self.arm[self.part] = self.start + (goal - self.start) * frac
         else:
             self.target = self.start + (goal - self.start) * frac
             move = ik_step_5dof(self.kin, q, grav, self.side, self.target, self.r_des, now, self.lift, self.z_desk + MIN_TABLE_CLEAR_M) - now
-            k = min(1.0, ARM_RATE_MAX * PUSH_DT / max(float(np.abs(move).max()), 1e-9))  # 속도 한계에 걸리면 관절 방향을 지키고 경로 시계를 늦춘다 (조정자 승인 2026-12-31)
+            k = min(1.0, vmax * PUSH_DT / max(float(np.abs(move).max()), 1e-9))  # 속도 한계에 걸리면 관절 방향을 지키고 경로 시계를 늦춘다 (조정자 승인 2026-12-31)
             self.arm[self.part], dt = now + move * k, PUSH_DT * k
         self.t += dt
         if self.t >= duration - 1e-9: self.queue.pop(0); self.t = 0.0
@@ -219,7 +245,7 @@ def scan_msg(desk, q, grav, what, number):  # 카메라 프로세스에 보내�
 class PushSession:  # HOLD_DESK의 스캔·밀기 진행. tick()은 100 Hz 제어 루프에서 매번 부른다
     def __init__(self, kin, say, auto=None):  # auto = 실기에서 수렴 뒤 1회 실행할 "red"|"blue"|"all"
         self.kin, self.say, self.auto = kin, say, auto
-        self.scan, self.push, self.stand, self.since, self.number, self.ticks, self.q, self.grav = None, None, False, None, 0, 0, None, None
+        self.scan, self.push, self.stand, self.since, self.number, self.q, self.grav = None, None, False, None, 0, None, None
 
     def request(self, what):
         if self.scan or self.push: return self.say("[거부] 이미 스캔·밀기 중입니다")
@@ -253,8 +279,7 @@ class PushSession:  # HOLD_DESK의 스캔·밀기 진행. tick()은 100 Hz 제�
             elif now - sent > D.SCAN_TIMEOUT_S + 1.0: self.scan = None; self.say("[거부] 스캔 응답 없음 (카메라 프로세스 확인)")
         if not self.push: return
         machine.goal = machine.bow_cmd  # 밀기 중 숙임각 잠금
-        self.ticks += 1
-        if self.ticks % 2: machine.arm = self.push.step(q, grav)
+        if machine.ctrl.since < PUSH_DT - 1e-9: machine.arm = self.push.step(q, grav)  # 직후 machine.step()이 RL 추론을 하지 않는 틱에만 IK (50 Hz 교차)
         if self.push.stage is None:
             self.push, machine.arm, machine.desk.lost_from = None, self.kin.ready[self.kin.arm], None
             self.say("[밀기] 팔 ready 복귀 완료")
@@ -265,7 +290,7 @@ class PushSession:  # HOLD_DESK의 스캔·밀기 진행. tick()은 100 Hz 제�
         if what == "all": return
         ok, why = validate_push(scan, what)
         if not ok: return self.say(why)
-        self.push, self.ticks = PushController(self.kin, scan[what], scan["green"], scan["z_desk"], math.atan2(grav[0], -grav[2])), 0
+        self.push = PushController(self.kin, scan[what], scan["green"], scan["z_desk"], math.atan2(grav[0], -grav[2]))
         self.say(f"[밀기] {KO[what]} 큐브 → 초록 구역, {'왼' if self.push.side == 'left' else '오른'}팔")
 
 
@@ -292,7 +317,7 @@ def push_check(attempt, B, tmp, end=55.0):  # 점검 9: MuJoCo 물리 + v1 RL + 
         def hooked(session, machine, *rest, stop=stop, left=left):  # 터미널 입력 대신 지정 구간에서 stand를 넣는다
             tick(session, machine, *rest)
             push = session.push
-            if stop and push and not session.stand and push.stage == stop and len(push.queue) == left and push.t > (0.5 if left == 5 else 1.0): session.command("stand", machine)
+            if stop and push and not session.stand and push.stage == stop and len(push.queue) == left and push.t > (0.5 if left == 5 else 0.3): session.command("stand", machine)
 
         inject = lambda io, t: signal.raise_signal(signal.SIGINT) if abs(t - end) < 0.005 else None
         PushSession.tick = hooked
@@ -301,12 +326,12 @@ def push_check(attempt, B, tmp, end=55.0):  # 점검 9: MuJoCo 물리 + v1 RL + 
         assert not isinstance(result, str), result
         rows = [json.loads(line) for line in Path(result.log).read_text().splitlines()]
         arm = float(np.abs(np.array(rows[-1]["q"])[io.kin.arm] - io.kin.ready[io.kin.arm]).max()); xy = env.d.body(f"{color}_block").xpos[:2]
-        other = "blue" if color == "red" else "red"; stages = {r.get("push") for r in rows}
+        other = "blue" if color == "red" else "red"; stages = {r.get("push") for r in rows}; busy = [r["t"] for r in rows if r.get("push")]
         safe = env.reason is None and result.why is None and other not in env.robot_touched and arm < 0.05 and not rows[-1].get("push")
         if stop: ok = safe and result.phase == "HOLD_STAND" and abs(rows[-1]["bow_cmd"]) < 1e-9 and "PUSH_RETURN" in stages and (stop == "PUSH_MOVE") == ("PUSH_MOVE" in stages)
         else: ok = safe and env.in_goal(color) and result.phase == "HOLD_DESK" and {"PUSH_LIFT", "PUSH_MOVE", "PUSH_RETURN"} <= stages
         print(f"[점검 9] z={z:.2f} {KO[color]} {side}{f' {stop} 중 stand' if stop else ''}: {'성공' if ok else '실패'} (큐브 x={xy[0]:.3f} y={xy[1]:+.3f}, "
-              f"사유 {env.reason or result.why or '없음'}, 타색 접촉 {'있음' if other in env.robot_touched else '없음'}, 팔 오차 {arm:.3f} rad, 끝 {result.phase})", flush=True)
+              f"사유 {env.reason or result.why or '없음'}, 타색 접촉 {'있음' if other in env.robot_touched else '없음'}, 소요 {busy[-1] - busy[0] if busy else 0:.2f} s, 팔 오차 {arm:.3f} rad, 끝 {result.phase})", flush=True)
         if not ok: failed.append((z, color, side, stop))
     assert not failed, f"밀기 실패 {len(failed)}/{len(cases) + len(aborts)}: {failed}"
 
@@ -349,8 +374,25 @@ def self_check():
         start = time.perf_counter(); sol = ik_step_5dof(kin, q, grav, "left", goal, push.r_des, push.lift, push.lift, z + MIN_TABLE_CLEAR_M); spent.append(time.perf_counter() - start)
     push.arm[push.part] = sol
     reach, ms = float(np.linalg.norm(push.contact(q, grav) - goal)), float(np.median(spent) * 1e3)
-    assert ms < 2.0 and reach < 0.05, (ms, reach)
-    print(f"[desk_push 점검] 통과: 3D 오차 " + ", ".join(f"{k} {v * 100:.1f} cm" for k, v in errors.items()) + f", 거부·완료 사유 4종, PNG, IK 1스텝 {ms:.2f} ms (목표 오차 {reach * 100:.1f} cm)")
+    assert ms < 1.0 and reach < 0.05, (ms, reach)
+    full, part = D.ground_frames(kin, q, grav)[0], D.ground_frames(lite_kin(kin), q, grav)[0]
+    assert len(part) < len(full) and all(np.abs(full[n][i] - part[n][i]).max() < 1e-12 for n in part for i in (0, 1))
+
+    def ref8(seed, tgt):  # 대조 기준: 경량화 전 식 그대로 (전체 FK, vstack 최소제곱 8회)
+        frames, origin = D.ground_frames(kin, q, grav); root, chain = arm_chain(kin, "left"); a, idx = seed.copy(), kin.arm[:5]
+        for _ in range(8):
+            r, p, axes, anchors = hand_pose(frames[root], chain, a); point = p + r @ CONTACT_LOCAL(1.0)
+            jac = np.vstack([np.cross(axes, point - anchors).T, W_ROT[:, None] * axes.T, W_POST * np.eye(5)])
+            err = np.concatenate([tgt + origin - point, W_ROT * 0.5 * np.cross(r.T, push.r_des.T).sum(0), W_POST * (push.lift - a)])
+            a = np.clip(a + np.linalg.solve(jac.T @ jac + IK_DAMPING ** 2 * np.eye(5), jac.T @ err), kin.lo[idx], kin.hi[idx])
+        return a
+
+    a, gap = ref8(ref8(sol, goal), goal), 0.0
+    for n in range(1, 21):  # 밀기 경로처럼 50 Hz마다 5 mm씩 움직이는 목표를 직전 해에서 이어 푼다
+        tgt = goal + [0, -0.005 * n, 0]; new = ik_step_5dof(kin, q, grav, "left", tgt, push.r_des, a, push.lift, 0.0)
+        gap, a = max(gap, float(np.abs(new - ref8(a, tgt)).max())), new
+    assert gap < 0.01, gap
+    print(f"[desk_push 점검] 통과: 3D 오차 " + ", ".join(f"{k} {v * 100:.1f} cm" for k, v in errors.items()) + f", 거부·완료 사유 4종, PNG, IK 1스텝 {ms:.2f} ms (목표 오차 {reach * 100:.1f} cm), 전체 FK 8회 해와 최대 차 {gap:.4f} rad")
 
 
 if __name__ == "__main__":

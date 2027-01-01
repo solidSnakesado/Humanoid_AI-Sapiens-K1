@@ -3,6 +3,7 @@
   드라이런: python3 real_k1_bow.py   (기본값, 명령 발행 0)
   실기    : python3 real_k1_bow.py --arm-interlock && K1_BOW_REAL_ARM=I_CONFIRM_SLING_AND_ESTOP_READY python3 real_k1_bow.py --mode real --confirm-sling-estop
   자율    : 위 명령에 --auto-desk 를 더하면 D436 깊이로 테이블을 찾아 숙인 채 유지하고(desk_gaze.py), --push red|blue 면 큐브를 초록 구역으로 민다(desk_push.py)
+감독    : k1_bow_supervisor.py가 조종기 트리거로 sim2real을 멈추고 이 run()을 이어받는다  |  음성: 제어 PC의 k1_voice_cmd.py가 보낸 /k1_bow/voice_cmd 를 HOLD_STAND·HOLD_DESK에서 터미널 입력과 똑같이 처리한다
 시작·종료 때는 슬링/손으로 지지한다. 정지 ReadyPose(발목 kp 40 N·m/rad × 2)만으로는 자립하지 못한다 (MuJoCo 0.9 s 낙상).
 """
 import argparse, json, math, os, secrets, select, signal, subprocess, sys, tarfile, tempfile, threading, time
@@ -25,6 +26,9 @@ DT, SOFT_LIMIT, ANKLE_SAFE_RATIO = 0.01, 0.9, 0.8  # safety_levels.yaml control_
 DAMPING_KD, DAMP_COUNT, FLUSH_S, REPUBLISH_S = 3.0, 10, 0.2, 0.1  # k1_config.yaml damping, ros_command_publisher.py, bridge_app.py EXIT_FLUSH_S
 RC_DAMP_S, RC_LINK_S, SENSOR_DAMP_S, OVERRUN_S = 0.3, 0.5, 0.2, 3 * DT  # safety_levels.yaml rc.damp_s, rc_link_debounce_s, tracking_hold_s, loop_overrun_factor
 CH7_DAMPING, CH7_READY, CH7_TOL = 1000, 1500, 50  # [us] radiomaster_pocket.yaml SC 스위치, safety_levels.yaml tolerance
+CH7_WORK = 2000  # [us] radiomaster_pocket.yaml CH7=2000 Velocity/Mimic 영역
+START_Q_VEL = 0.55  # [rad] walk_natural/params/sim2real.yaml 무릎 기본 0.63 vs ready 0.36 차 0.27 rad + 균형 여유, MuJoCo 0~150 ms 인계 실측 |q-ready|max=0.39 rad
+FAST_WATCH_S, FAST_PUB_WAIT_S = 0.01, 0.5  # [s] Velocity 인계 시 명령 발행자 0 확인 10 ms×3회=30 ms, 최대 대기 0.5 s (자립 낙상 한계 200 ms는 발행자가 이미 0일 때의 30 ms로 지킨다)
 WATCH_S, PRECHECK_N, FRESH_S, WAIT_S = 0.5, 3, 0.1, 15.0  # real_interlock.py 발행자 감시·표본 수, 작업 지시 Stage 3-A 신선도, bridge_app.py 첫 수신 대기
 TILT_MAX, TILT_MARGIN, TILT_MIN, SIDE_MAX = (math.radians(d) for d in (72, 20, 25, 18))  # 작업 지시 Stage 3-A 동적 기울기 가드
 START_BOW, START_SIDE, START_Q = math.radians(15), 0.20, 0.35  # 작업 지시 Stage 3-A 직립 시작 자세 [rad, 중력 y성분, rad]
@@ -36,6 +40,9 @@ NEXT = {"HANDOVER": "BOW_DOWN", "BOW_DOWN": "HOLD_BOW", "HOLD_BOW": "BOW_UP", "B
 LIMITS = {"bow_deg": (0.0, D.BOW_MAX_DEG), "max_bow_deg": (0.0, D.BOW_MAX_DEG), "down_rate": (0.0, 0.9), "up_rate": (0.0, 0.5), "hold_s": (0.0, 15.0)}  # bow_rl.py PLAY_BOWS 58°, 04_bow_look.py DOWN·UP, 작업 지시
 LOG_MAX_BYTES = 200 * 2**20  # 08_k1_jetson_bridge.py --max-log-mb
 S6_HINT = "docker exec ai_sapiens /command/s6-svc -d /run/service/ai_sapiens_sim2real"
+VOICE_TOPIC = "/k1_bow/voice_cmd"  # 작업 지시 Stage 3-D, k1_voice_cmd.py 발행 토픽과 같은 값
+VOICE_FRESH_S = 1.5  # [s] 작업 지시 Stage 3-D: 수신 후 이보다 늦게 처리되는 음성 명령은 폐기
+VOICE_CMDS = frozenset(("scan", "push red", "push blue", "red", "blue", "0", "stand", "auto"))  # 작업 지시 Stage 3-D: 터미널 입력 중 음성 허용 목록 (숙임각 숫자는 0만)
 def find_official(key, override=None):
     pkg, rel = FILES[key]; paths = [Path(p) / "share" / pkg / rel for p in (f"/root/ros2_ws/install/{pkg}", *os.environ.get("AMENT_PREFIX_PATH", "").split(":")) if p]
     paths += [root / sub / pkg / rel for root in (Path.home() / "k1_teleop_ws/ai_sapiens", WS / "assets/ai_sapiens") for sub in ("", "ai_sapiens_controllers")]
@@ -130,10 +137,11 @@ say = D.say
 tilt_of = lambda grav: math.acos(min(1.0, max(-1.0, -grav[2])))
 def gravity_of(w, x, y, z):  # orientation.conjugate() * [0, 0, -1] (imu_sensor_handle.cpp, shared_control_data.hpp). 월드 yaw와 무관하다.
     w, x, y, z = np.array([w, x, y, z], float) / math.hypot(w, x, y, z); return np.array([2.0 * (w * y - x * z), -2.0 * (y * z + w * x), -(1.0 - 2.0 * (x * x + y * y))], float)
+ch7_damping = lambda rc: rc.ch7 is not None and abs(rc.ch7 - CH7_DAMPING) <= CH7_TOL
 def rc_emergency(rc):
-    bad = ((not rc.valid, "RC 상태 무효"), (rc.estop, "E-Stop 활성"), (not rc.released, "E-Stop 미해제"), (rc.ch7 is not None and abs(rc.ch7 - CH7_DAMPING) <= CH7_TOL, "CH7 Damping")); return ", ".join(why for on, why in bad if on) or None
+    bad = ((not rc.valid, "RC 상태 무효"), (rc.estop, "E-Stop 활성"), (not rc.released, "E-Stop 미해제"), (ch7_damping(rc), "CH7 Damping")); return ", ".join(why for on, why in bad if on) or None
 class Sensors:  # 최신값과 도착 시각 보관. 무효 메시지는 버려서 수신 두절로 처리하고, RC 비상은 뒤이은 정상 메시지가 덮지 못하게 붙잡는다.
-    def __init__(self, order, clock): self.order, self.clock, self.js, self.imu, self.rc, self.sticky, self.link_bad, self.cam = order, clock, None, None, None, None, None, None  # cam: D436 프로세스 연결(D.DeskLink)
+    def __init__(self, order, clock): self.order, self.clock, self.js, self.imu, self.rc, self.sticky, self.link_bad, self.cam, self.voice = order, clock, None, None, None, None, None, None, None  # cam: D436 프로세스 연결(D.DeskLink), voice: 아직 처리 안 한 음성 (시각, 명령)
     def on_js(self, m):
         if len(m.name) == len(m.position) == len(m.velocity) and set(self.order) <= set(m.name):
             q, qd = remap(m.position, m.name, self.order), remap(m.velocity, m.name, self.order)
@@ -142,9 +150,11 @@ class Sensors:  # 최신값과 도착 시각 보관. 무효 메시지는 버려�
         quat, gyro = (m.orientation.w, m.orientation.x, m.orientation.y, m.orientation.z), (m.angular_velocity.x, m.angular_velocity.y, m.angular_velocity.z)
         valid = m.orientation_covariance[0] != -1.0 and m.angular_velocity_covariance[0] != -1.0  # -1 = 데이터 없음 (sensor_msgs/Imu)
         if valid and all(map(math.isfinite, quat + gyro)) and math.hypot(*quat) > 1e-6: self.imu = (self.clock(), np.array(gyro, float), gravity_of(*quat))
+    def on_voice(self, m):
+        if (text := m.data.strip()) in VOICE_CMDS: self.voice = (self.clock(), text)
     def on_rc(self, m):
-        ch7 = next((int(c.rc_us) for c in m.channels if c.rc_channel == 7 and c.valid), None)
-        rc = NS(valid=m.status_data_valid, estop=m.estop_active, released=m.estop_released, link=m.rc_link_ok and m.is_control_input_safe and ch7 is not None, ch7=ch7)
+        ch = {int(c.rc_channel): int(c.rc_us) for c in m.channels if c.valid}; ch7 = ch.get(7)
+        rc = NS(ch=ch, valid=m.status_data_valid, estop=m.estop_active, released=m.estop_released, link=m.rc_link_ok and m.is_control_input_safe and ch7 is not None, ch7=ch7)
         self.rc = (self.clock(), rc); self.sticky, self.link_bad = self.sticky or rc_emergency(rc), None if rc.link else self.link_bad or self.rc[0]
 def arm_interlock():
     INTERLOCK.unlink(missing_ok=True)
@@ -158,15 +168,20 @@ def static_fails(args):  # 인터락 1: ROS 접속 전 검사. 무장 파일은 
             fails.append("[1] 무장 파일 만료(10분) 또는 소유자·권한·시각 이상")
     except (OSError, ValueError, KeyError, TypeError, AttributeError): fails.append("[1] 무장 파일 없음 또는 손상: --arm-interlock 을 먼저 실행하세요")
     INTERLOCK.unlink(missing_ok=True); return fails
-def runtime_fails(io, kin, auto_desk=False):  # 인터락 3~6: 구독 연결 뒤, 발행자 생성 전 검사 (2번 범위 검사는 parse_args).
-    counts = [(io.sleep(WATCH_S if i else 0.0), io.pubs())[1] for i in range(PRECHECK_N)]; fails = [f"[3] 명령 발행자 수 {counts} (모두 0이어야 함) → {S6_HINT}"] if any(counts) else []; s, now = io.sensors, io.now()
+def runtime_fails(io, kin, auto_desk=False, from_velocity=False):  # 인터락 3~6: 구독 연결 뒤, 발행자 생성 전 검사 (2번 범위 검사는 parse_args).
+    if from_velocity:  # 로봇이 혼자 서 있으므로 0이 연속 PRECHECK_N회면 바로 통과한다
+        counts, end = [], io.now() + FAST_PUB_WAIT_S
+        while (len(counts) < PRECHECK_N or any(counts[-PRECHECK_N:])) and io.now() < end: io.sleep(FAST_WATCH_S); counts.append(io.pubs())
+        counts = counts[-PRECHECK_N:]
+    else: counts = [(io.sleep(WATCH_S if i else 0.0), io.pubs())[1] for i in range(PRECHECK_N)]
+    fails = [f"[3] 명령 발행자 수 {counts} (모두 0이어야 함) → {S6_HINT}"] if any(counts) else []; s, now = io.sensors, io.now()
     if io.joint_source != "param": fails.append("[4] 컨트롤러 joints 파라미터 조회 실패 (실기는 설정 파일로 대체할 수 없음)")
     if auto_desk and (s.cam is None or s.cam.stamp is None or now - s.cam.stamp > D.FRESH_DEPTH_S): fails.append(f"[7] D436 깊이 수신 없음 (최근 {D.FRESH_DEPTH_S} s): {D.DEPTH_TOPIC}")
     if old := [topic for topic, x in ((JS_TOPIC, s.js), (IMU_TOPIC, s.imu), (RC_TOPIC, s.rc)) if x is None or now - x[0] > FRESH_S]: return fails + [f"[4] 최근 {FRESH_S} s 수신 없음 또는 형식·관절 이름 이상: {old}"]
     rc, off, grav = s.rc[1], np.abs(s.js[1] - kin.ready), s.imu[2]
     if s.sticky or not rc.link: fails.append(f"[5] RC 비정상: {s.sticky or '링크 불량 또는 입력 불안전'}")
-    if rc.ch7 is None or abs(rc.ch7 - CH7_READY) > CH7_TOL: fails.append(f"[5] CH7(SC)={rc.ch7}: ReadyPose({CH7_READY}±{CH7_TOL}) 위치가 아님")
-    if abs(bow_of(grav)) > START_BOW or abs(grav[1]) > START_SIDE or off.max() > START_Q:
+    if rc.ch7 is None or all(abs(rc.ch7 - us) > CH7_TOL for us in ((CH7_READY, CH7_WORK) if from_velocity else (CH7_READY,))): fails.append(f"[5] CH7(SC)={rc.ch7}: ReadyPose({CH7_READY}±{CH7_TOL}){f'·Velocity({CH7_WORK})' if from_velocity else ''} 위치가 아님")
+    if abs(bow_of(grav)) > START_BOW or abs(grav[1]) > START_SIDE or off.max() > (START_Q_VEL if from_velocity else START_Q):
         fails.append(f"[6] 직립 ReadyPose 아님: bow {math.degrees(bow_of(grav)):.1f}°, 측면 {grav[1]:.2f}, 관절 최대차 {off.max():.2f} rad ({kin.names[off.argmax()]})")
     return fails
 def refuse(fails):
@@ -203,10 +218,15 @@ def hazard(s, now, gap, bow_cmd):  # 즉시 Damping 사유 (없으면 None).
 def poll_bow_input(machine, hold_s, session):  # HOLD_STAND·HOLD_DESK 중 비차단 표준입력: 숙임각(0~58°), 0·stand 직립 복귀, auto 재탐색, scan·push 색.
     try:
         if not (sys.stdin and sys.stdin.isatty() and select.select([sys.stdin], [], [], 0.0)[0]): return
-        line = sys.stdin.readline().strip()
+        apply_input(sys.stdin.readline().strip(), machine, hold_s, session)
+    except (OSError, ValueError): say("[거부] 터미널 입력을 읽지 못했습니다")
+def apply_input(line, machine, hold_s, session):  # 터미널과 음성 입력이 같이 쓰는 명령 실행 경로
+    try:
         if not line or session and session.command(line, machine): return
         if line == "auto" and machine.desk:
-            machine.desk.reset(); machine.phase, machine.t = "DESK_SEARCH", 0.0; return say("[자율] 테이블 재탐색 시작")
+            machine.desk.reset(); machine.phase, machine.t = "DESK_SEARCH", 0.0
+            if session and session.auto is None: session.auto = "all"  # 재고정 뒤에도 자동 1회 3D 스캔
+            return say("[자율] 테이블 재탐색 시작")
         deg = 0.0 if line == "stand" else float(line); lo, hi = LIMITS["bow_deg"]
         if not (math.isfinite(deg) and lo <= deg <= hi): return say(f"[거부] {lo}~{hi} 사이 각도(도)만 입력하세요: {line!r}")
         machine.goal, machine.phase, machine.t = math.radians(deg), "BOW_DOWN" if deg else "BOW_UP", 0.0; say(f"[실기] 새 목표 {deg:.1f}° 숙임 → {hold_s:.1f}s 유지 → 0° 복귀 시작 (RL 자립 유지)" if deg else "[실기] 0° 직립 복귀 시작 (RL 자립 유지)")
@@ -217,7 +237,7 @@ def damp(io, publish, count=DAMP_COUNT):  # pos=측정각, kp=0, kd=3, ff=0. 한
         try: publish(pos, zeros, zeros, [DAMPING_KD] * JOINTS)
         except Exception as ex: say(f"[경고] Damping 발행 실패: {ex!r}")
         io.sleep(DT)
-def run(args, kin, ctrl, make_io):
+def run(args, kin, ctrl, make_io, on_tick=None, keep_io=False):  # keep_io: 감독 모듈이 io를 계속 쓴다 (발행자만 해제)
     real, stop, old, publish, handed, why, log = args.mode == "real", [], {}, None, False, None, None
     if real: refuse(static_fails(args))
     io, tag = make_io(), "[실기]" if real else "[드라이런]"
@@ -227,10 +247,10 @@ def run(args, kin, ctrl, make_io):
         for sig in STOP_SIGNALS: old[sig] = signal.signal(sig, lambda signum, _: stop.append(signum))  # 플래그만 세워 finally의 Damping을 보장한다
         s, zeros, kp, kd = io.sensors, [0.0] * JOINTS, remap(kin.kp, kin.names, io.joints).tolist(), remap(kin.kd, kin.names, io.joints).tolist()
         if real:
-            say("[실기] 사전 점검 중. HANDOVER가 끝날 때까지 슬링/손으로 지지하세요"); refuse(runtime_fails(io, kin, args.auto_desk) + (["종료 신호 수신"] if stop else [])); publish = io.make_publisher()
+            say("[실기] 사전 점검 중. HANDOVER가 끝날 때까지 슬링/손으로 지지하세요"); refuse(runtime_fails(io, kin, args.auto_desk, args.from_velocity) + (["종료 신호 수신"] if stop else [])); publish = io.make_publisher()
         ctrl.step_substep(DT, s.imu[1], s.imu[2], 0.0, kin.ready[kin.arm], s.js[1], s.js[2]); ctrl.reset()  # 루프 시작 전 NumPy 캐시 예열
         machine, start, ticks, worst_gap, worst_err, worst_j, seen = BowMachine(kin, ctrl, args, s.js[1]), io.now(), 0, 0.0, 0.0, "-", set(); prev = watch = report = next_t = start
-        session = P.PushSession(kin, say, (args.push or ("all" if args.scan_desk else None)) if real else None) if machine.desk else None
+        session = P.PushSession(kin, say, (args.push or "all") if real else None) if machine.desk else None
         while not stop and (real or (io.now() - start < args.duration and (args.auto_desk or machine.phase != "HOLD_STAND"))):
             now = io.now(); gap, prev = now - prev, now; why = hazard(s, now, gap, machine.bow_cmd)
             if gap > OVERRUN_S and "overrun" not in seen: seen.add("overrun"); say(f"{tag} [경고] 단일 틱 루프 지연 {gap * 1000:.1f}ms (> {OVERRUN_S * 1000:.0f}ms, {SENSOR_DAMP_S * 1000:.0f}ms 초과 시 Damping)")
@@ -243,7 +263,7 @@ def run(args, kin, ctrl, make_io):
                 why = f"이중 발행자 {n}" if n > 1 else None
             if why and real:
                 damp(io, publish); say(f"[DAMP_LATCH] {why} → Damping {DAMP_COUNT}회 발행, 종료까지 10 Hz 재발행 (Ctrl+C로 종료)"); log.write(json.dumps({"t": now - start, "phase": machine.phase, "why": why}, ensure_ascii=False) + "\n")
-                while not stop and io.pubs() <= 1:  # 다른 발행자가 있으면 서로 덮어쓰지 않게 멈춘다
+                while not stop and io.pubs() <= 1 and not (keep_io and ch7_damping(s.rc[1]) and io.now() - s.rc[0] <= FRESH_S):  # 다른 발행자가 있으면 서로 덮어쓰지 않게 멈춘다. 감독 실행은 CH7=1000이면 복귀
                     damp(io, publish, 1); io.sleep(REPUBLISH_S - DT)
                 break
             if why and why[:5] not in seen:
@@ -262,6 +282,13 @@ def run(args, kin, ctrl, make_io):
                 say(f"{tag} {phase} → {machine.phase}")
                 if real and machine.phase == "HOLD_STAND": say(f"[완료] 직립 복귀, RL 균형 유지 중! 다음 숙임각(0~58 숫자+Enter, 예: 35 또는 50.8{', auto=테이블 재탐색, scan, push red|blue' if machine.desk else ''})을 입력하거나, 완전 종료 시 슬링 지지 후 SC(CH7)=1000 / Ctrl+C")
             if real and machine.phase in ("HOLD_STAND", "HOLD_DESK"): poll_bow_input(machine, args.hold_s, session)
+            if s.voice:  # 한 번만 소비한다. 이동 중에 온 음성은 나중에 실행하지 않고 버린다
+                (stamp, cmd), s.voice = s.voice, None
+                if now - stamp <= VOICE_FRESH_S:
+                    if not real: say(f"[드라이런][음성 수신] {cmd}")
+                    elif machine.phase in ("HOLD_STAND", "HOLD_DESK"): say(f"[음성] 명령 수신: {cmd}"); apply_input(cmd, machine, args.hold_s, session)
+                    else: say(f"[음성] 무시({machine.phase}): {cmd}")
+            if on_tick: on_tick(s, machine, session, now)
             if now - report >= 2.0:  # 작업 지시 Stage 3-A 상태 줄 주기
                 report = now; say(f"{tag} bow실측={math.degrees(bow):.1f}° 목표={math.degrees(bow_cmd):.1f}° |target-meas|최대={err:.3f}rad({jname}) CH7={s.rc[1].ch7} 루프최대={worst_gap * 1000:.1f}ms")
             next_t = max(next_t + DT, now); io.sleep(max(0.0, next_t - io.now()))
@@ -269,23 +296,23 @@ def run(args, kin, ctrl, make_io):
         if machine.desk and not real:
             D.desk_dryrun_summary(io, machine.desk, DT)
             if args.scan_desk or args.push: P.dryrun_scan(io, machine.desk, say)
-        return NS(phase=machine.phase, why=why, handed=handed, seen=seen, log=log.name)
+        return NS(phase=machine.phase, why=why, handed=handed, seen=seen, log=log.name, stop=bool(stop))
     finally:
         try:
             if publish and not handed:
                 damp(io, publish); io.sleep(FLUSH_S)  # 전송 큐가 비기 전에 ROS가 닫히지 않게
                 say(f"[종료] Damping {DAMP_COUNT}회 발행 (kp=0 kd=3 ff=0)")
         finally:
-            io.close()
+            getattr(io, "drop_publisher", lambda: None)() if keep_io else io.close()
             if log: log.close()
             for sig, handler in old.items(): signal.signal(sig, handler)
 class RosIO:  # 컨테이너 로컬 ROS 2 (환경의 RMW·공유메모리 설정 그대로). 명령 발행자는 실기 인터락 통과 뒤 make_publisher()만 만든다.
-    now, link = staticmethod(time.monotonic), None
+    now, link, _pub = staticmethod(time.monotonic), None, None
     def sleep(self, seconds): self.link.sleep(seconds) if self.link else time.sleep(seconds)  # 자는 동안 카메라 프로세스 파이프를 비운다
     def __init__(self, args, kin):
         import rclpy; from ai_sapiens_interfaces.msg import JointImpedanceCommand, RcStatus; from rcl_interfaces.srv import GetParameters
         from rclpy.executors import SingleThreadedExecutor; from rclpy.node import Node; from rclpy.qos import QoSProfile, ReliabilityPolicy
-        from rclpy.signals import SignalHandlerOptions; from sensor_msgs.msg import Imu, JointState
+        from rclpy.signals import SignalHandlerOptions; from sensor_msgs.msg import Imu, JointState; from std_msgs.msg import String
         class GuardedNode(Node):
             unlocked = False
             def create_publisher(self, msg_type, topic, *a, **k):
@@ -298,6 +325,7 @@ class RosIO:  # 컨테이너 로컬 ROS 2 (환경의 RMW·공유메모리 설정
             self.executor.add_node(self.node); best = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, depth=5)  # ros_state_tap.py
             self.node.create_subscription(JointState, JS_TOPIC, self.sensors.on_js, best), self.node.create_subscription(Imu, IMU_TOPIC, self.sensors.on_imu, best)
             self.node.create_subscription(RcStatus, RC_TOPIC, self.sensors.on_rc, 200)  # RC_DEPTH: 순간 E-Stop도 놓치지 않게
+            self.node.create_subscription(String, VOICE_TOPIC, self.sensors.on_voice, 10)  # 읽기 전용 구독 (작업 지시 Stage 3-D: depth 10)
             if args.auto_desk:  # 영상 역직렬화가 100 Hz 루프의 GIL을 잡지 않게 카메라는 별도 프로세스가 구독한다 (실기 드라이런 루프최대 167 ms)
                 self.link = self.sensors.cam = D.DeskLink(self.now, D.worker_cmd("--ros-worker", [find_official(key, getattr(args, key)) for key in FILES], args.log_dir, args.max_bow_deg))
             self.thread = threading.Thread(target=self.executor.spin, daemon=True); self.thread.start(); client = self.node.create_client(GetParameters, "/joint_group_impedance_controller/get_parameters")
@@ -318,7 +346,12 @@ class RosIO:  # 컨테이너 로컬 ROS 2 (환경의 RMW·공유메모리 설정
         self.node.unlocked = True; pub, self.node.unlocked = self.node.create_publisher(self.msg, CMD_TOPIC, 10), False  # RELIABLE/VOLATILE depth 10 (ros_command_publisher.py)
         def publish(pos, ff, kp, kd):
             msg = self.msg(positions=pos, feedforward=ff, kp=kp, kd=kd); msg.header.stamp = self.node.get_clock().now().to_msg(); pub.publish(msg)
+        self._pub = pub
         return publish
+    def drop_publisher(self):  # STANDBY 복귀 때 CMD_TOPIC 발행자를 0으로
+        try: self._pub and self.node.destroy_publisher(self._pub)
+        except Exception: pass
+        self._pub = None
     def close(self):
         for fn in (self.rclpy.try_shutdown, lambda: self.thread and self.thread.join(3.0), self.executor.shutdown, self.node.destroy_node, lambda: self.link and self.link.close()):
             try: fn()
@@ -326,7 +359,7 @@ class RosIO:  # 컨테이너 로컬 ROS 2 (환경의 RMW·공유메모리 설정
 def pack(out, weights, kin):
     ctrl = Controller(weights, kin)  # 형식·기준점·게인 검증을 통과한 정책만 묶는다
     with tarfile.open(out, "w:gz") as tar:
-        for path in (Path(__file__).resolve(), Path(D.__file__).resolve(), Path(P.__file__).resolve(), Path(weights).resolve(), Path(weights).resolve().with_name("sim2real_bow.yaml")): tar.add(path, f"k1_bow_exec/{path.name}")
+        for path in (Path(__file__).resolve(), Path(D.__file__).resolve(), Path(P.__file__).resolve(), Path(__file__).resolve().with_name("k1_bow_supervisor.py"), Path(weights).resolve(), Path(weights).resolve().with_name("sim2real_bow.yaml")): tar.add(path, f"k1_bow_exec/{path.name}")
     print(f"""[번들] {out} (정책 {Path(weights).resolve().parent.name}, 기준점 {'v2' if ctrl.use_hinge else 'v1'})
   1) PC    : scp {out} <jetson>:/tmp/k1_bow_exec.tar.gz   2) Jetson: docker cp /tmp/k1_bow_exec.tar.gz ai_sapiens:/tmp/ && docker exec ai_sapiens tar -xzf /tmp/k1_bow_exec.tar.gz -C /tmp
   3) 컨테이너 안(docker exec -it ai_sapiens bash, ROS 환경 source 뒤): cd /tmp/k1_bow_exec && python3 real_k1_bow.py   ← 드라이런부터
@@ -428,7 +461,7 @@ def self_check(weights):  # CPU 오프라인 점검 9항목 (ROS·실물 접속 
             P.push_check(attempt, B, tmp)
         else: print("[점검 5·7·9] 생략: mujoco 또는 bow_rl.py 없음 (.venv에서 실행하세요)")
         pack(tmp / "b.tar.gz", weights, kin)
-        code = "import sys; sys.modules.update(dict.fromkeys(('mujoco', 'PIL', 'cv2', 'torch'))); import numpy as np, real_k1_bow as r; D = r.D; k = r.Kin(*(r.find_official(x) for x in r.FILES)); " \
+        code = "import sys; sys.modules.update(dict.fromkeys(('mujoco', 'PIL', 'cv2', 'torch', 'rclpy'))); import numpy as np, real_k1_bow as r, k1_bow_supervisor; D = r.D; k = r.Kin(*(r.find_official(x) for x in r.FILES)); " \
                "c = r.Controller('policy_weights.npz', k); g = np.array([0, 0, -1.0]); t = c.step_substep(0.01, np.zeros(3), g, 0.0, k.ready[k.arm], k.ready, np.zeros(23)); " \
                "p, rot, arms = D.cam_pose_ground(k, k.ready, g); mm = D.synth_depth(p, rot, [((0.66, 0, 0.835), (0.3, 0.45, 0.015), None)]); det = D.detect_desk(mm, D.intrinsics_of(848, 480), p, rot, arms); " \
                "D.write_depth_png('desk.png', mm, det['mask']); assert np.isfinite(t).all() and abs(det['z_m'] - 0.85) < 0.02 and 'bow_rl' not in sys.modules; " \
@@ -439,12 +472,12 @@ def self_check(weights):  # CPU 오프라인 점검 9항목 (ROS·실물 접속 
         for i, bundle in enumerate(p for p in (tmp / "b.tar.gz", WS / "outputs/real_k1_bow_exec.tar.gz") if p.exists()):
             (out := tmp / f"bundle{i}").mkdir()
             with tarfile.open(bundle) as tar: tar.extractall(out, filter="data")
-            assert sorted(p.name for p in (out / "k1_bow_exec").iterdir()) == ["desk_gaze.py", "desk_push.py", "policy_weights.npz", "real_k1_bow.py", "sim2real_bow.yaml"], bundle
+            assert sorted(p.name for p in (out / "k1_bow_exec").iterdir()) == ["desk_gaze.py", "desk_push.py", "k1_bow_supervisor.py", "policy_weights.npz", "real_k1_bow.py", "sim2real_bow.yaml"], bundle
             subprocess.run([sys.executable, "-c", code], cwd=out / "k1_bow_exec", check=True)
-    print("[점검 6·8] 번들 풀기(5파일) → mujoco·PIL·cv2·torch 없이 import·추론·테이블·3D 물체 검출·IK 1스텝·PNG 저장 성공\n[점검] 모두 통과")
+    print("[점검 6·8] 번들 풀기(6파일) → mujoco·PIL·cv2·torch·rclpy 없이 import·추론·테이블·3D 물체 검출·IK 1스텝·PNG 저장 성공\n[점검] 모두 통과")
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); ap.add_argument("--mode", choices=("dry-run", "real"), default="dry-run", help="기본 dry-run은 명령을 발행하지 않는다")
-    for flag, text in (("--confirm-sling-estop", "실기: 슬링 체결·E-Stop 대기 확인"), ("--arm-interlock", "10분 일회용 무장 파일 생성"), ("--disarm-interlock", "무장 파일 삭제"), ("--self-check", "CPU 오프라인 점검"), ("--auto-desk", "D436 깊이로 테이블을 찾아 숙인 채 유지"), ("--scan-desk", "드라이런/고정 시 초록 구역 및 빨강·파랑 큐브 3D 좌표 스캔 실행")):
+    for flag, text in (("--confirm-sling-estop", "실기: 슬링 체결·E-Stop 대기 확인"), ("--arm-interlock", "10분 일회용 무장 파일 생성"), ("--disarm-interlock", "무장 파일 삭제"), ("--self-check", "CPU 오프라인 점검"), ("--auto-desk", "D436 깊이로 테이블을 찾아 숙인 채 유지"), ("--scan-desk", "드라이런 3D 좌표 스캔 실행 (실기 --auto-desk는 고정 뒤 항상 1회 스캔)"), ("--from-velocity", "Velocity(CH7=2000) 직립 인계 모드: 30 ms 빠른 발행자 확인 + 0.55 rad 관절 허용")):
         ap.add_argument(flag, action="store_true", help=text)
     for flag, value, text in (("--bow-deg", 20.0, "[도]"), ("--down-rate", 0.25, "[rad/s]"), ("--up-rate", 0.20, "[rad/s]"), ("--hold-s", 3.0, "[s]"), ("--duration", 15.0, "드라이런 시간 [s] (실기는 무시)"), ("--max-bow-deg", D.BOW_MAX_DEG, "[도] 자율 탐색·추종 최대 숙임각")):
         ap.add_argument(flag, type=float, default=value, help=f"{text} (기본 {value})")
